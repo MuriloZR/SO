@@ -26,10 +26,10 @@ _kernel_inicio:
         ld    r0, _trampolim_escreve     ; carrega o endereço da chamada escreve em r0
         st    r0, (tabela_syscalls+4)    ; põe o endereço da chamada no "idx" 2 da tabela de chamadas
 
-        ld    r0, _trampolim_le          ; carrega o endereço da chamada escreve em r0
+        ld    r0, _trampolim_le          ; carrega o endereço da chamada le em r0
         st    r0, (tabela_syscalls+6)    ; põe o endereço da chamada no "idx" 3 da tabela de chamadas
 
-        ld    r0, _trampolim_espera_proc ; carrega o endereço da chamada escreve em r0
+        ld    r0, _trampolim_espera_proc ; carrega o endereço da chamada espera_proc em r0
         st    r0, (tabela_syscalls+8)    ; põe o endereço da chamada no "idx" 4 da tabela de chamadas
 
         ld    r0, so_escalona_trampolim  ; carrega o endereço de so_escalona_trampolim em r0
@@ -130,6 +130,9 @@ _f_le:
     ret
 
 _trampolim_le:
+    ld   bp, sp
+    add  bp, 2
+    push bp ; quadro
     call  _f_kernel_le
     ret
 

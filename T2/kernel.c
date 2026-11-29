@@ -37,6 +37,10 @@ struct Processo tabela_processos[NUM_PROCESSOS];
 int pilhas[NUM_PROCESSOS][STACK_SIZE]; // cada processo tem 256 bytes pra trabalhar
 int next_pid = 1;
 
+// "Processo" idle
+int idle_pilha[TAM_QUADRO];
+void idle_loop(void) { for (;;) {} }
+
 int idx_livre_tabela(void);
 int idx_por_pid(int pid);
 int pid_gen(void);
@@ -54,7 +58,7 @@ void cpu_halt(void);
 int kernel_cria_proc(void (*entry)(void));
 int kernel_mata_proc(int pid, int *quadro);
 int kernel_escreve(int c);
-int kernel_le(void);
+int kernel_le(int *quadro);
 int kernel_espera_proc(int pid, int *quadro);
 
 // por enquanto, todo código da pasta programas/ tem que ter um init
@@ -69,7 +73,9 @@ int le_console(void); // le o primeiro caractere do console
 // auxiliar pra escrever strings
 void kernel_puts(char *s);
 
+int bloqueia_processo_atual(int *quadro);
 void acorda_esperando(int pid);
+void trata_pendencias_leitura(void);
 
 // retorna o primeiro índice [0, NUM_PROCESSOS) livre da tabela de processos
 // se nenhum estiver livre retorna -1
@@ -181,9 +187,15 @@ void salva_contexto(int idx_tabela, int *quadro) {
 
 // restaura o contexto de uma entrada da tabela pra ser executado novamentes
 void restaura_contexto(int idx_tabela, int *quadro) {
-    if (idx_tabela < 0) { return; }
-    for (int i = 0; i < TAM_QUADRO; i++) {
-        quadro[i] = tabela_processos[idx_tabela].quadro[i];
+    if (idx_tabela < 0) {
+        for (int i = 0; i < TAM_QUADRO; i++) { tabela_processos[idx_tabela].quadro[i] = 0; }
+        quadro[REG_IP] = (int)idle_loop;
+        quadro[REG_SP] = (int)&idle_pilha[TAM_QUADRO];
+        quadro[REG_SR] = 0x000;
+    } else {
+        for (int i = 0; i < TAM_QUADRO; i++) {
+            quadro[i] = tabela_processos[idx_tabela].quadro[i];
+        }
     }
 }
 
@@ -222,6 +234,7 @@ void escolhe_proximo(void) {
 
 void so_escalona(int *quadro) {
     salva_contexto(processo_execucao, quadro); // tem verificação para o proc_exe == -1
+    trata_pendencias_leitura();
     escolhe_proximo();
     restaura_contexto(processo_execucao, quadro);  // tem verificação para o proc_exe == -1
 }
@@ -269,9 +282,11 @@ void kernel_puts(char *s) {
     }
 }
 
-int kernel_le(void) {
+int kernel_le(int *quadro) {
     int contagem = console_disponivel();
     if (contagem < 1) {
+        tabela_processos[processo_execucao].motivo_bloqueio = LEITURA;
+        bloqueia_processo_atual(quadro);
         return -1;
     } else {
         return le_console();
@@ -303,7 +318,19 @@ void acorda_esperando(int pid) {
             tabela_processos[i].estado = PRONTO;
             tabela_processos[i].pid_esperado = 0;
             tabela_processos[i].motivo_bloqueio = NENHUM;
-            tabela_processos[i].quadro[0] = 0; // coloca o valor de retorno no r0 do processo
+            // 0 representa que o processo esperado morreu
+            // é escrito no r0 do processo, seguindo a convenção
+            tabela_processos[i].quadro[0] = 0;
+        }
+    }
+}
+
+void trata_pendencias_leitura(void) {
+    for (int i = 0; i < NUM_PROCESSOS; i++) {
+        if (tabela_processos[i].estado == BLOQUEADO && tabela_processos[i].motivo_bloqueio == LEITURA && console_disponivel() >= 1) {
+            tabela_processos[i].quadro[0] = le_console();
+            tabela_processos[i].estado = PRONTO;
+            tabela_processos[i].motivo_bloqueio = NENHUM;
         }
     }
 }
