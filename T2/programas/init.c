@@ -4,34 +4,64 @@
 void proc2() {
     for (;;) {}
 }
+int pid_filho;
+void filho_simples() {
+    escreve('B');
+    mata_proc(pid_filho);
+}
+
+int pid_c;
+void proc_c() {
+    escreve('1');
+    mata_proc(pid_c);
+}
+
+int pid_b;
+void proc_b() {
+    int r = espera_proc(pid_c);
+    if (r == 0) { escreve('2'); } else { escreve('X'); }
+    mata_proc(pid_b);
+}
 
 void init() {
-    if (cria_proc(proc2) == 2) {
+    if (espera_proc(99) == -1) {
         escreve('0');
     } else {
         escreve('X');
     }
-    if (mata_proc(2) == 2) {
+    if (espera_proc(0) == -1) {
         escreve('0');
     } else {
         escreve('X');
     }
-    if (cria_proc(proc2) == 3) {
+    if (espera_proc(-1) == -1) {
         escreve('0');
     } else {
         escreve('X');
     }
-    if (mata_proc(3) == 3) {
+    if (espera_proc(1) == -1) {
         escreve('0');
     } else {
         escreve('X');
     }
 
-    int c = 0;
-    while (1) {
-        c = le();
-        if (c == '*') { break; }
-        if (c > 0) { escreve(c); }
+    pid_filho = cria_proc(filho_simples);
+    escreve('A');
+    int r = espera_proc(pid_filho);
+    if (r == 0) {
+        escreve('C');
+    }
+
+    pid_b = cria_proc(proc_b);
+    pid_c = cria_proc(proc_c);
+    r = espera_proc(pid_b);
+    if (r == 0) {
+        escreve('3');
+    }
+
+    r = espera_proc(pid_filho);
+    if (r == -1) {
+        escreve('0');
     }
 
     mata_proc(1);

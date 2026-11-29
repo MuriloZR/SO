@@ -1,27 +1,36 @@
-#include "mstdlib.h"
-
 #define NUM_PROCESSOS 8
-#define TAM_QUADRO  16
+#define TAM_QUADRO   16
 
 #define PID_INIT 1
 
+// ESTADOS
 #define LIVRE       0
 #define EXECUCAO    1
 #define PRONTO      2
 #define BLOQUEADO   3
 
+// ÍNDICES DOS REGISTRADORES NO QUADRO
 #define REG_SP 6
 #define REG_IP 7
 #define REG_SR 8
 
+// MOTIVOS DE BLOQUEIO DE PROCESSOS
+#define NENHUM  0
+#define ESCRITA 1
+#define LEITURA 2
+#define ESPERA  3
+
 #define STACK_SIZE 128
 
 struct Processo {
-    int pid;
+// parte 1
+    int pid; //
     int estado;
     int quadro[TAM_QUADRO];
+// parte 2
+    int motivo_bloqueio; //
+    int pid_esperado; // quem ele está esperando quando chama espera_proc
 };
-// #define Processo struct Processo
 
 int processo_execucao = -1; // -1 significa nenhum em execução
 struct Processo tabela_processos[NUM_PROCESSOS];
@@ -29,11 +38,14 @@ int pilhas[NUM_PROCESSOS][STACK_SIZE]; // cada processo tem 256 bytes pra trabal
 int next_pid = 1;
 
 int idx_livre_tabela(void);
+int idx_por_pid(int pid);
 int pid_gen(void);
+
 int monta_quadro_inicial(int idx_tabela, int pid, int sp, int ip);
 void salva_contexto(int idx_tabela, int *quadro);
 void restaura_contexto(int idx_tabela, int *quadro);
 void so_escalona(int *quadro);
+
 int inicializa_processos(int *quadro);
 void encerra_processos(void);
 void cpu_halt(void);
@@ -42,7 +54,11 @@ void cpu_halt(void);
 int kernel_cria_proc(void (*entry)(void));
 int kernel_mata_proc(int pid, int *quadro);
 int kernel_escreve(int c);
+int kernel_le(void);
+int kernel_espera_proc(int pid, int *quadro);
 
+// por enquanto, todo código da pasta programas/ tem que ter um init
+// essa declaração serve pra poder compilar e linkar os arquivos .asm
 void init(void);
 
 // auxiliares definidas em ponte.asm
@@ -50,11 +66,28 @@ int escreve_caractere(int c);
 int console_disponivel(void); // retorna o número de caracteres no console
 int le_console(void); // le o primeiro caractere do console
 
+// auxiliar pra escrever strings
+void kernel_puts(char *s);
+
+void acorda_esperando(int pid);
+
 // retorna o primeiro índice [0, NUM_PROCESSOS) livre da tabela de processos
 // se nenhum estiver livre retorna -1
 int idx_livre_tabela(void) {
     for (int i = 0; i < NUM_PROCESSOS; i++) {
         if (tabela_processos[i].estado == LIVRE) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+// retorna o idx da tabela de processos que tem o pid do argumento
+// se não existir retorna -1
+int idx_por_pid(int pid) {
+    for (int i = 0; i < NUM_PROCESSOS; i++) {
+        if (tabela_processos[i].pid == pid) {
             return i;
         }
     }
@@ -76,6 +109,8 @@ int monta_quadro_inicial(int idx_tabela, int pid, int sp, int ip) {
     tabela_processos[idx_tabela].pid = pid;
     for (int i = 0; i < TAM_QUADRO; i++) { tabela_processos[idx_tabela].quadro[i] = 0; } // limpa o quadro do processo antes de alocar um novo processo
     tabela_processos[idx_tabela].estado = PRONTO;
+    tabela_processos[idx_tabela].pid_esperado = 0;
+    tabela_processos[idx_tabela].motivo_bloqueio = NENHUM;
     tabela_processos[idx_tabela].quadro[REG_SP] = sp;
     tabela_processos[idx_tabela].quadro[REG_IP] = ip;
     tabela_processos[idx_tabela].quadro[REG_SR] = 0x0000; // já habilita as interrupções
@@ -114,13 +149,7 @@ int proc_morre(int *quadro) {
 
 // quando um processo faz a chamada de matar processo em um outro
 int proc_mata(int pid) {
-    int idx_morto = -1;
-    for (int i = 0; i < NUM_PROCESSOS; i++) {
-        if (tabela_processos[i].pid == pid) {
-            idx_morto = i;
-            break;
-        }
-    }
+    int idx_morto = idx_por_pid(pid);
     if (idx_morto < 0) { return -1; }
     int pid_morto = libera_entrada(idx_morto);
     return pid_morto;
@@ -131,6 +160,7 @@ int kernel_mata_proc(int pid, int *quadro) {
     if (pid < 1) { return -1; }
     if (pid == PID_INIT) { encerra_processos(); return PID_INIT; } // encerra e execução se tentar matar o init
     int ret = 0;
+    acorda_esperando(pid);
     // o handler assume que processo_execucao >= 0
     // pois algum processo precisa estar exeutando pra fazer uma chamada
     if (pid == tabela_processos[processo_execucao].pid) {
@@ -208,18 +238,10 @@ int inicializa_processos(int *quadro) {
     return 0;
 }
 
-// ainda não tem metricas reais, então a unica coisa
-// printada é "FIM"
+// ainda não tem metricas reais
 void print_metricas(void) {
-    char s[4];
-    s[0] = 'F';
-    s[1] = 'I';
-    s[2] = 'M';
-    s[3] = '\0';
     kernel_escreve('\n');
-    for (int i = 0; i < 4; i++) {
-        kernel_escreve(s[i]);
-    }
+    kernel_puts("Fim do S.O.");
     kernel_escreve('\n');
 }
 
@@ -235,9 +257,16 @@ void encerra_processos(void) {
 }
 
 int kernel_escreve(int c) {
-    if (c == '\0') return 0;
-      escreve_caractere(c);
-      return 1;
+    if (c == '\0') { return 0; }
+    escreve_caractere(c);
+    return 1;
+}
+
+void kernel_puts(char *s) {
+    char *p = s;
+    while (*p != '\0') {
+        escreve_caractere(*p++);
+    }
 }
 
 int kernel_le(void) {
@@ -246,5 +275,35 @@ int kernel_le(void) {
         return -1;
     } else {
         return le_console();
+    }
+}
+
+void erro_inicializacao(void) {
+    kernel_puts("Erro na inicializacao do S.O.");
+    cpu_halt();
+}
+
+int bloqueia_processo_atual(int *quadro) {
+    if (processo_execucao < 0) { return -1; }
+    tabela_processos[processo_execucao].estado = BLOQUEADO;
+    so_escalona(quadro);
+    return quadro[0];
+}
+
+int kernel_espera_proc(int pid, int *quadro) {
+    if (processo_execucao < 0 || pid == tabela_processos[processo_execucao].pid ||  pid < 1 || idx_por_pid(pid) < 0) { return -1; }
+    tabela_processos[processo_execucao].pid_esperado = pid;
+    tabela_processos[processo_execucao].motivo_bloqueio = ESPERA;
+    return bloqueia_processo_atual(quadro);
+}
+
+void acorda_esperando(int pid) {
+    for (int i = 0; i < NUM_PROCESSOS; i++) {
+        if (tabela_processos[i].estado == BLOQUEADO && tabela_processos[i].motivo_bloqueio == ESPERA && tabela_processos[i].pid_esperado == pid) {
+            tabela_processos[i].estado = PRONTO;
+            tabela_processos[i].pid_esperado = 0;
+            tabela_processos[i].motivo_bloqueio = NENHUM;
+            tabela_processos[i].quadro[0] = 0; // coloca o valor de retorno no r0 do processo
+        }
     }
 }

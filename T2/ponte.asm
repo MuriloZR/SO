@@ -1,8 +1,9 @@
         .equ    TICKS_POR_FATIA = 4000
-        .equ    KERNEL_CRIA_PROC = 0 ; Código Syscall KERNEL_CRIA_PROC
-        .equ    KERNEL_MATA_PROC = 1 ; Código da Syscall KERNEL_MATA_PROC
-        .equ    KERNEL_ESCREVE   = 2 ; Código da Syscall KERNEL_ESCREVE
-        .equ    KERNEL_LE        = 3 ; Código da Syscall KERNEL_LE
+        .equ    KERNEL_CRIA_PROC    = 0 ; Código Syscall KERNEL_CRIA_PROC
+        .equ    KERNEL_MATA_PROC    = 1 ; Código da Syscall KERNEL_MATA_PROC
+        .equ    KERNEL_ESCREVE      = 2 ; Código da Syscall KERNEL_ESCREVE
+        .equ    KERNEL_LE           = 3 ; Código da Syscall KERNEL_LE
+        .equ    KERNEL_ESPERA_PROC  = 4 ; Código da Syscall KERNEL_ESPERA_PROC
 
 _kernel_inicio:
         ; programa o relógio (só dá pra fazer com "outb", que C não tem)
@@ -25,8 +26,11 @@ _kernel_inicio:
         ld    r0, _trampolim_escreve     ; carrega o endereço da chamada escreve em r0
         st    r0, (tabela_syscalls+4)    ; põe o endereço da chamada no "idx" 2 da tabela de chamadas
 
-        ld    r0, _trampolim_le     ; carrega o endereço da chamada escreve em r0
+        ld    r0, _trampolim_le          ; carrega o endereço da chamada escreve em r0
         st    r0, (tabela_syscalls+6)    ; põe o endereço da chamada no "idx" 3 da tabela de chamadas
+
+        ld    r0, _trampolim_espera_proc ; carrega o endereço da chamada escreve em r0
+        st    r0, (tabela_syscalls+8)    ; põe o endereço da chamada no "idx" 4 da tabela de chamadas
 
         ld    r0, so_escalona_trampolim  ; carrega o endereço de so_escalona_trampolim em r0
         st    r0, (retomada_escalonador) ; põe o endereço de so_escalona_trampolim em retomada_escalonador
@@ -35,6 +39,8 @@ _kernel_inicio:
         add     r0, -32
         push    r0
         call    _f_inicializa_processos
+        cmp     r0, 0
+        jmpc    ne, _erro_inicializacao
         add     sp, 2
 
         ld      sp, pilha_sistema      ; carrega o endereço da pilha do sistema para sp
@@ -138,6 +144,28 @@ _f_le_console:
     ret
 
 ; ============================
+; Chamada 4: KERNEL_ESPERA_PROC
+; ============================
+_f_espera_proc:
+    push  bp
+    ld    bp, sp
+    ld    r0, KERNEL_ESPERA_PROC  ; carrega o valor da Syscall pra bios chamar
+    ld    r1, (bp+4)              ; Parâmetro: pid do processo a ser esperado
+    trap  7
+    ld    sp, bp
+    pop   bp
+    ret
+
+_trampolim_espera_proc:
+    ld    bp, sp
+    add   bp, 2
+    push  bp    ; quadro
+    push  r1    ; pid
+    call  _f_kernel_espera_proc
+    add   sp, 4
+    ret
+
+; ============================
 ; TRAMPOLIM DO ESCALONADOR
 ; ============================
 so_escalona_trampolim:
@@ -152,3 +180,8 @@ so_escalona_trampolim:
 ; ============================
 _f_cpu_halt:
     halt
+
+; escreve 'X' e encerra o sistema
+_erro_inicializacao:
+    call _f_erro_inicializacao
+    call _f_cpu_halt
