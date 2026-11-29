@@ -1,7 +1,8 @@
         .equ    TICKS_POR_FATIA = 4000
         .equ    KERNEL_CRIA_PROC = 0 ; Código Syscall KERNEL_CRIA_PROC
         .equ    KERNEL_MATA_PROC = 1 ; Código da Syscall KERNEL_MATA_PROC
-        .equ    KERNEL_ESCREVE   = 2 ; Código da Syscall KERNEL_MATA_PROC
+        .equ    KERNEL_ESCREVE   = 2 ; Código da Syscall KERNEL_ESCREVE
+        .equ    KERNEL_LE        = 3 ; Código da Syscall KERNEL_LE
 
 _kernel_inicio:
         ; programa o relógio (só dá pra fazer com "outb", que C não tem)
@@ -23,6 +24,9 @@ _kernel_inicio:
 
         ld    r0, _trampolim_escreve     ; carrega o endereço da chamada escreve em r0
         st    r0, (tabela_syscalls+4)    ; põe o endereço da chamada no "idx" 2 da tabela de chamadas
+
+        ld    r0, _trampolim_le     ; carrega o endereço da chamada escreve em r0
+        st    r0, (tabela_syscalls+6)    ; põe o endereço da chamada no "idx" 3 da tabela de chamadas
 
         ld    r0, so_escalona_trampolim  ; carrega o endereço de so_escalona_trampolim em r0
         st    r0, (retomada_escalonador) ; põe o endereço de so_escalona_trampolim em retomada_escalonador
@@ -97,6 +101,42 @@ _trampolim_escreve:
     add   sp, 2
     ret
 
+; um auxiliar de escrita chamado pelo kernel
+_f_escreve_caractere:
+        push    bp
+        ld      bp, sp
+        ld      r0, (bp+4) ; adapta às convenções de argumentos, da pilha(mcc) para os registradores (bios)
+        call    bios_putc
+        ld      sp, bp
+        pop     bp
+        ret
+
+; ============================
+; Chamada 3: KERNEL_LE
+; ============================
+_f_le:
+    push  bp
+    ld    bp, sp
+    ld    r0, KERNEL_LE     ; carrega o valor da Syscall pra bios chamar
+    trap  7                 ; não recebe nenhum parâmetro
+    ld    sp, bp
+    pop   bp
+    ret
+
+_trampolim_le:
+    call  _f_kernel_le
+    ret
+
+; auxiliar que retorna quantos caracteres tem no console
+_f_console_disponivel:
+    call bios_console_disponivel
+    ret
+
+; auxiliar que lê o primeiro caractere disponível no console
+_f_le_console:
+    call bios_console_le
+    ret
+
 ; ============================
 ; TRAMPOLIM DO ESCALONADOR
 ; ============================
@@ -112,15 +152,3 @@ so_escalona_trampolim:
 ; ============================
 _f_cpu_halt:
     halt
-
-; ============================
-; AUXILIAR DE ESCRITA
-; ============================
-_f_escreve_caractere:
-        push    bp
-        ld      bp, sp
-        ld      r0, (bp+4)
-        outb    r0, (1)
-        ld      sp, bp
-        pop     bp
-        ret

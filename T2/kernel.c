@@ -43,7 +43,12 @@ int kernel_cria_proc(void (*entry)(void));
 int kernel_mata_proc(int pid, int *quadro);
 int kernel_escreve(int c);
 
-int escreve_caractere(int c); // definida no ponte.asm
+void init(void);
+
+// auxiliares definidas em ponte.asm
+int escreve_caractere(int c);
+int console_disponivel(void); // retorna o número de caracteres no console
+int le_console(void); // le o primeiro caractere do console
 
 // retorna o primeiro índice [0, NUM_PROCESSOS) livre da tabela de processos
 // se nenhum estiver livre retorna -1
@@ -191,36 +196,12 @@ void so_escalona(int *quadro) {
     restaura_contexto(processo_execucao, quadro);  // tem verificação para o proc_exe == -1
 }
 
-// se o processo retorna dá problema
-void proc2() {
-    for (;;) {}
-}
-
-void init() {
-    if (cria_proc(proc2) == 2) {
-        escreve('0');
-    } else {
-        escreve('X');
-    }
-    if (mata_proc(2) == 2) {
-        escreve('0');
-    } else {
-        escreve('X');
-    }
-    if (cria_proc(proc2) == 3) {
-        escreve('0');
-    } else {
-        escreve('X');
-    }
-    if (mata_proc(3) == 3) {
-        escreve('0');
-    } else {
-        escreve('X');
-    }
-    mata_proc(PID_INIT);
-}
-
 int inicializa_processos(int *quadro) {
+    for (int i = 0; i < NUM_PROCESSOS; i++) {
+        libera_entrada(i);
+    }
+    next_pid = 1;
+    processo_execucao = -1;
     int pid = kernel_cria_proc(init);
     if (pid != PID_INIT) { return -1; }
     so_escalona(quadro);
@@ -257,4 +238,13 @@ int kernel_escreve(int c) {
     if (c == '\0') return 0;
       escreve_caractere(c);
       return 1;
+}
+
+int kernel_le(void) {
+    int contagem = console_disponivel();
+    if (contagem < 1) {
+        return -1;
+    } else {
+        return le_console();
+    }
 }
