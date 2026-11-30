@@ -1,9 +1,11 @@
 #include "../mstdlib.h"
 
 // se o processo retorna dá problema
+// não sei se ainda dá problema, acho q sim
 void proc2() {
     for (;;) {}
 }
+
 int pid_filho;
 void filho_simples() {
     escreve('B');
@@ -23,7 +25,11 @@ void proc_b() {
     mata_proc(pid_b);
 }
 
-void init() {
+void teste_1(void) {
+    // Output esperado:
+    // 0000ABC1230
+    // Fim do S.O.
+
     if (espera_proc(99) == -1) {
         escreve('0');
     } else {
@@ -63,6 +69,10 @@ void init() {
     if (r == -1) {
         escreve('0');
     }
+}
 
+void init() {
+    // teste_1();
+    escreve(le());
     mata_proc(1);
 }

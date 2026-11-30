@@ -188,7 +188,7 @@ void salva_contexto(int idx_tabela, int *quadro) {
 // restaura o contexto de uma entrada da tabela pra ser executado novamentes
 void restaura_contexto(int idx_tabela, int *quadro) {
     if (idx_tabela < 0) {
-        for (int i = 0; i < TAM_QUADRO; i++) { tabela_processos[idx_tabela].quadro[i] = 0; }
+        for (int i = 0; i < TAM_QUADRO; i++) { quadro[i] = 0; }
         quadro[REG_IP] = (int)idle_loop;
         quadro[REG_SP] = (int)&idle_pilha[TAM_QUADRO];
         quadro[REG_SR] = 0x000;
@@ -285,9 +285,9 @@ void kernel_puts(char *s) {
 int kernel_le(int *quadro) {
     int contagem = console_disponivel();
     if (contagem < 1) {
+        if (processo_execucao < 0) { return -1; }
         tabela_processos[processo_execucao].motivo_bloqueio = LEITURA;
-        bloqueia_processo_atual(quadro);
-        return -1;
+        return bloqueia_processo_atual(quadro);
     } else {
         return le_console();
     }

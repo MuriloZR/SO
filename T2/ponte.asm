@@ -134,6 +134,7 @@ _trampolim_le:
     add  bp, 2
     push bp ; quadro
     call  _f_kernel_le
+    add  sp, 2
     ret
 
 ; auxiliar que retorna quantos caracteres tem no console

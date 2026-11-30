@@ -65,7 +65,7 @@ test: $(OUT)/teste
 
 $(OUT)/teste: teste.c kernel.c $(HEADERS)
 	@mkdir -p $(OUT)
-	gcc -std=gnu11 -Wall -Wno-pointer-to-int-cast -ffunction-sections -Wl,--gc-sections -o $@ teste.c
+	gcc -g -std=gnu11 -Wall -Wno-pointer-to-int-cast -fsanitize=address,undefined -fno-omit-frame-pointer -ffunction-sections -Wl,--gc-sections -o build/teste teste.c
 
 clean:
 	rm -rf $(OUT)
