@@ -30,6 +30,7 @@ struct Processo {
 // parte 2
     int motivo_bloqueio; //
     int pid_esperado; // quem ele está esperando quando chama espera_proc
+    int c_escrita; // salva o caractere a ser escrito quando ocorre um bloqueio de escrita
 };
 
 int processo_execucao = -1; // -1 significa nenhum em execução
@@ -57,7 +58,7 @@ void cpu_halt(void);
 // chamadas
 int kernel_cria_proc(void (*entry)(void));
 int kernel_mata_proc(int pid, int *quadro);
-int kernel_escreve(int c);
+int kernel_escreve(int c, int *quadro);
 int kernel_le(int *quadro);
 int kernel_espera_proc(int pid, int *quadro);
 
@@ -66,9 +67,13 @@ int kernel_espera_proc(int pid, int *quadro);
 void init(void);
 
 // auxiliares definidas em ponte.asm
-int escreve_caractere(int c);
+int escreve_caractere(int c); // escreve um caractere usando a bios
 int console_disponivel(void); // retorna o número de caracteres no console
 int le_console(void); // le o primeiro caractere do console
+int console_estado(void); // retorna o valor da porta de estado do console
+
+// trata o retorno de console_estado()
+int console_pronto_escrita(void);
 
 // auxiliar pra escrever strings
 void kernel_puts(char *s);
@@ -76,6 +81,7 @@ void kernel_puts(char *s);
 int bloqueia_processo_atual(int *quadro);
 void acorda_esperando(int pid);
 void trata_pendencias_leitura(void);
+void trata_pendencias_escrita(void);
 
 // retorna o primeiro índice [0, NUM_PROCESSOS) livre da tabela de processos
 // se nenhum estiver livre retorna -1
@@ -234,6 +240,7 @@ void escolhe_proximo(void) {
 
 void so_escalona(int *quadro) {
     salva_contexto(processo_execucao, quadro); // tem verificação para o proc_exe == -1
+    trata_pendencias_escrita();
     trata_pendencias_leitura();
     escolhe_proximo();
     restaura_contexto(processo_execucao, quadro);  // tem verificação para o proc_exe == -1
@@ -253,9 +260,9 @@ int inicializa_processos(int *quadro) {
 
 // ainda não tem metricas reais
 void print_metricas(void) {
-    kernel_escreve('\n');
+    escreve_caractere('\n');
     kernel_puts("Fim do S.O.");
-    kernel_escreve('\n');
+    escreve_caractere('\n');
 }
 
 // mata todos os processos e para a cpu
@@ -269,10 +276,18 @@ void encerra_processos(void) {
     cpu_halt();
 }
 
-int kernel_escreve(int c) {
+int kernel_escreve(int c, int *quadro) {
     if (c == '\0') { return 0; }
-    escreve_caractere(c);
-    return 1;
+    if (!console_pronto_escrita()) {
+        if (processo_execucao < 0) { return -1; }
+        tabela_processos[processo_execucao].motivo_bloqueio = ESCRITA;
+        tabela_processos[processo_execucao].c_escrita = c;
+        return bloqueia_processo_atual(quadro);
+    }
+    else {
+        escreve_caractere(c);
+        return 1;
+    }
 }
 
 void kernel_puts(char *s) {
@@ -312,6 +327,7 @@ int kernel_espera_proc(int pid, int *quadro) {
     return bloqueia_processo_atual(quadro);
 }
 
+// acorda quem estava esperando a morte do processo identificado por pid
 void acorda_esperando(int pid) {
     for (int i = 0; i < NUM_PROCESSOS; i++) {
         if (tabela_processos[i].estado == BLOQUEADO && tabela_processos[i].motivo_bloqueio == ESPERA && tabela_processos[i].pid_esperado == pid) {
@@ -329,6 +345,21 @@ void trata_pendencias_leitura(void) {
     for (int i = 0; i < NUM_PROCESSOS; i++) {
         if (tabela_processos[i].estado == BLOQUEADO && tabela_processos[i].motivo_bloqueio == LEITURA && console_disponivel() >= 1) {
             tabela_processos[i].quadro[0] = le_console();
+            tabela_processos[i].estado = PRONTO;
+            tabela_processos[i].motivo_bloqueio = NENHUM;
+        }
+    }
+}
+
+int console_pronto_escrita(void) {
+    return (console_estado() & 1);
+}
+
+void trata_pendencias_escrita(void) {
+    for (int i = 0; i < NUM_PROCESSOS; i++) {
+        if (tabela_processos[i].estado == BLOQUEADO && tabela_processos[i].motivo_bloqueio == ESCRITA && console_pronto_escrita()) {
+            escreve_caractere(tabela_processos[i].c_escrita);
+            tabela_processos[i].quadro[0] = 1;
             tabela_processos[i].estado = PRONTO;
             tabela_processos[i].motivo_bloqueio = NENHUM;
         }

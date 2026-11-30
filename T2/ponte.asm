@@ -51,61 +51,64 @@ _kernel_inicio:
 ; Chamada 0: KERNEL_CRIA_PROC
 ; ============================
 _f_cria_proc:
-    push  bp
-    ld    bp, sp
-    ld    r0, KERNEL_CRIA_PROC    ; carrega o valor da Syscall pra bios chamar
-    ld    r1, (bp+4)              ; Parâmetro: ponteiro do programa
-    trap  7
-    ld    sp, bp
-    pop   bp
-    ret
+        push  bp
+        ld    bp, sp
+        ld    r0, KERNEL_CRIA_PROC    ; carrega o valor da Syscall pra bios chamar
+        ld    r1, (bp+4)              ; Parâmetro: ponteiro do programa
+        trap  7
+        ld    sp, bp
+        pop   bp
+        ret
 
 _trampolim_cria_proc:
-    push  r1
-    call  _f_kernel_cria_proc
-    add   sp, 2
-    ret
+        push  r1
+        call  _f_kernel_cria_proc
+        add   sp, 2
+        ret
 
 ; ============================
 ; Chamada 1: KERNEL_MATA_PROC
 ; ============================
 _f_mata_proc:
-    push  bp
-    ld    bp, sp
-    ld    r0, KERNEL_MATA_PROC    ; carrega o valor da Syscall pra bios chamar
-    ld    r1, (bp+4)              ; Parâmetro: pid do processo a ser morto
-    trap  7
-    ld    sp, bp
-    pop   bp
-    ret
+        push  bp
+        ld    bp, sp
+        ld    r0, KERNEL_MATA_PROC    ; carrega o valor da Syscall pra bios chamar
+        ld    r1, (bp+4)              ; Parâmetro: pid do processo a ser morto
+        trap  7
+        ld    sp, bp
+        pop   bp
+        ret
 
 _trampolim_mata_proc:
-    ld    bp, sp
-    add   bp, 2
-    push  bp    ; quadro
-    push  r1    ; pid
-    call  _f_kernel_mata_proc
-    add   sp, 4
-    ret
+        ld    bp, sp
+        add   bp, 2
+        push  bp    ; quadro
+        push  r1    ; pid
+        call  _f_kernel_mata_proc
+        add   sp, 4
+        ret
 
 ; ============================
 ; Chamada 2: KERNEL_ESCREVE
 ; ============================
 _f_escreve:
-    push  bp
-    ld    bp, sp
-    ld    r0, KERNEL_ESCREVE     ; carrega o valor da Syscall pra bios chamar
-    ld    r1, (bp+4)             ; Parâmetro: char a ser escrito
-    trap  7
-    ld    sp, bp
-    pop   bp
-    ret
+        push  bp
+        ld    bp, sp
+        ld    r0, KERNEL_ESCREVE     ; carrega o valor da Syscall pra bios chamar
+        ld    r1, (bp+4)             ; Parâmetro: char a ser escrito
+        trap  7
+        ld    sp, bp
+        pop   bp
+        ret
 
 _trampolim_escreve:
-    push  r1    ; char
-    call  _f_kernel_escreve
-    add   sp, 2
-    ret
+        ld    bp, sp
+        add   bp, 2
+        push  bp    ; quadro
+        push  r1    ; char
+        call  _f_kernel_escreve
+        add   sp, 4
+        ret
 
 ; um auxiliar de escrita chamado pelo kernel
 _f_escreve_caractere:
@@ -117,57 +120,61 @@ _f_escreve_caractere:
         pop     bp
         ret
 
+_f_console_estado:
+        inb     r0, (2)
+        ret
+
 ; ============================
 ; Chamada 3: KERNEL_LE
 ; ============================
 _f_le:
-    push  bp
-    ld    bp, sp
-    ld    r0, KERNEL_LE     ; carrega o valor da Syscall pra bios chamar
-    trap  7                 ; não recebe nenhum parâmetro
-    ld    sp, bp
-    pop   bp
-    ret
+        push  bp
+        ld    bp, sp
+        ld    r0, KERNEL_LE     ; carrega o valor da Syscall pra bios chamar
+        trap  7                 ; não recebe nenhum parâmetro
+        ld    sp, bp
+        pop   bp
+        ret
 
 _trampolim_le:
-    ld   bp, sp
-    add  bp, 2
-    push bp ; quadro
-    call  _f_kernel_le
-    add  sp, 2
-    ret
+        ld   bp, sp
+        add  bp, 2
+        push bp ; quadro
+        call  _f_kernel_le
+        add  sp, 2
+        ret
 
 ; auxiliar que retorna quantos caracteres tem no console
 _f_console_disponivel:
-    call bios_console_disponivel
-    ret
+        call bios_console_disponivel
+        ret
 
 ; auxiliar que lê o primeiro caractere disponível no console
 _f_le_console:
-    call bios_console_le
-    ret
+        call bios_console_le
+        ret
 
 ; ============================
 ; Chamada 4: KERNEL_ESPERA_PROC
 ; ============================
 _f_espera_proc:
-    push  bp
-    ld    bp, sp
-    ld    r0, KERNEL_ESPERA_PROC  ; carrega o valor da Syscall pra bios chamar
-    ld    r1, (bp+4)              ; Parâmetro: pid do processo a ser esperado
-    trap  7
-    ld    sp, bp
-    pop   bp
-    ret
+        push  bp
+        ld    bp, sp
+        ld    r0, KERNEL_ESPERA_PROC  ; carrega o valor da Syscall pra bios chamar
+        ld    r1, (bp+4)              ; Parâmetro: pid do processo a ser esperado
+        trap  7
+        ld    sp, bp
+        pop   bp
+        ret
 
 _trampolim_espera_proc:
-    ld    bp, sp
-    add   bp, 2
-    push  bp    ; quadro
-    push  r1    ; pid
-    call  _f_kernel_espera_proc
-    add   sp, 4
-    ret
+        ld    bp, sp
+        add   bp, 2
+        push  bp    ; quadro
+        push  r1    ; pid
+        call  _f_kernel_espera_proc
+        add   sp, 4
+        ret
 
 ; ============================
 ; TRAMPOLIM DO ESCALONADOR
@@ -183,9 +190,9 @@ so_escalona_trampolim:
 ; PARADA DO SISTEMA
 ; ============================
 _f_cpu_halt:
-    halt
+        halt
 
 ; escreve 'X' e encerra o sistema
 _erro_inicializacao:
-    call _f_erro_inicializacao
-    call _f_cpu_halt
+        call _f_erro_inicializacao
+        call _f_cpu_halt

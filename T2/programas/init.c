@@ -72,7 +72,8 @@ void teste_1(void) {
 }
 
 void init() {
-    // teste_1();
+    teste_1();
+    escreve('\n');
     escreve(le());
     mata_proc(1);
 }
