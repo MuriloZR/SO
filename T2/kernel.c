@@ -31,12 +31,14 @@ struct Processo {
     int motivo_bloqueio; //
     int pid_esperado; // quem ele está esperando quando chama espera_proc
     int c_escrita; // salva o caractere a ser escrito quando ocorre um bloqueio de escrita
+// parte 3
 };
 
 int processo_execucao = -1; // -1 significa nenhum em execução
 struct Processo tabela_processos[NUM_PROCESSOS];
 int pilhas[NUM_PROCESSOS][STACK_SIZE]; // cada processo tem 256 bytes pra trabalhar
 int next_pid = 1;
+int fila_processos[NUM_PROCESSOS];
 
 // "Processo" idle
 int idle_pilha[TAM_QUADRO];
@@ -45,6 +47,7 @@ void idle_loop(void) { for (;;) {} }
 int idx_livre_tabela(void);
 int idx_por_pid(int pid);
 int pid_gen(void);
+void muda_estado(int idx_tabela, int estado_novo);
 
 int monta_quadro_inicial(int idx_tabela, int pid, int sp, int ip);
 void salva_contexto(int idx_tabela, int *quadro);
@@ -115,12 +118,46 @@ int pid_gen(void) {
     return prev_pid;
 }
 
+int busca_processo_fila(int idx_tabela) {
+    for (int i = 0; i < NUM_PROCESSOS; i++) {
+        if (fila_processos[i] == idx_tabela) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int idx_livre_fila(void) {
+    for (int i = 0; i < NUM_PROCESSOS; i++) {
+        if (fila_processos[i] == -1) { return i; }
+    }
+
+    return -1;
+}
+
+void muda_estado(int idx_tabela, int estado_novo) {
+    if (idx_tabela < 0 || idx_tabela >= NUM_PROCESSOS) { return; }
+    if (estado_novo == tabela_processos[idx_tabela].estado) { return; }
+    int estado_antigo = tabela_processos[idx_tabela].estado;
+    if (estado_antigo == PRONTO) {
+        for (int i = busca_processo_fila(idx_tabela); i >= 0 && i < NUM_PROCESSOS-1; i++) {
+            fila_processos[i] = fila_processos[i+1];
+        }
+        fila_processos[NUM_PROCESSOS-1] = -1;
+    } else if (estado_novo == PRONTO) {
+        int idx_livre = idx_livre_fila();
+        if (idx_livre < 0) { return; }
+        fila_processos[idx_livre] = idx_tabela;
+    }
+    tabela_processos[idx_tabela].estado = estado_novo;
+}
+
 // limpa o quadro anterior e monta o do processo @pid na entrada @idx_tabela
 int monta_quadro_inicial(int idx_tabela, int pid, int sp, int ip) {
     if (pid < 1 || idx_tabela < 0 || idx_tabela >= NUM_PROCESSOS) { return -1; }
     tabela_processos[idx_tabela].pid = pid;
     for (int i = 0; i < TAM_QUADRO; i++) { tabela_processos[idx_tabela].quadro[i] = 0; } // limpa o quadro do processo antes de alocar um novo processo
-    tabela_processos[idx_tabela].estado = PRONTO;
+    muda_estado(idx_tabela, PRONTO);
     tabela_processos[idx_tabela].pid_esperado = 0;
     tabela_processos[idx_tabela].motivo_bloqueio = NENHUM;
     tabela_processos[idx_tabela].quadro[REG_SP] = sp;
@@ -146,7 +183,7 @@ int kernel_cria_proc(void (*entry)(void)) {
 int libera_entrada(int idx_morto) {
     int pid_morto = tabela_processos[idx_morto].pid;
     tabela_processos[idx_morto].pid = 0;
-    tabela_processos[idx_morto].estado = LIVRE;
+    muda_estado(idx_morto, LIVRE);
     return pid_morto;
 }
 
@@ -221,7 +258,7 @@ void escolhe_proximo(void) {
             } else {
                 if (tabela_processos[idx].estado == PRONTO) {
                     processo_execucao = idx;
-                    tabela_processos[idx].estado = EXECUCAO;
+                    muda_estado(idx, EXECUCAO);
                     return;
                 }
             }
@@ -229,7 +266,7 @@ void escolhe_proximo(void) {
     } else {
         for (int i = 0; i < NUM_PROCESSOS; i++) {
             if (tabela_processos[i].estado == PRONTO) {
-                tabela_processos[i].estado = EXECUCAO;
+                muda_estado(i, EXECUCAO);
                 processo_execucao = i;
                 return;
             }
@@ -249,6 +286,9 @@ void so_escalona(int *quadro) {
 int inicializa_processos(int *quadro) {
     for (int i = 0; i < NUM_PROCESSOS; i++) {
         libera_entrada(i);
+    }
+    for (int i = 0; i < NUM_PROCESSOS; i++) {
+        fila_processos[i] = -1;
     }
     next_pid = 1;
     processo_execucao = -1;
@@ -315,7 +355,7 @@ void erro_inicializacao(void) {
 
 int bloqueia_processo_atual(int *quadro) {
     if (processo_execucao < 0) { return -1; }
-    tabela_processos[processo_execucao].estado = BLOQUEADO;
+    muda_estado(processo_execucao, BLOQUEADO);
     so_escalona(quadro);
     return quadro[0];
 }
@@ -331,7 +371,7 @@ int kernel_espera_proc(int pid, int *quadro) {
 void acorda_esperando(int pid) {
     for (int i = 0; i < NUM_PROCESSOS; i++) {
         if (tabela_processos[i].estado == BLOQUEADO && tabela_processos[i].motivo_bloqueio == ESPERA && tabela_processos[i].pid_esperado == pid) {
-            tabela_processos[i].estado = PRONTO;
+            muda_estado(i, PRONTO);
             tabela_processos[i].pid_esperado = 0;
             tabela_processos[i].motivo_bloqueio = NENHUM;
             // 0 representa que o processo esperado morreu
@@ -345,7 +385,7 @@ void trata_pendencias_leitura(void) {
     for (int i = 0; i < NUM_PROCESSOS; i++) {
         if (tabela_processos[i].estado == BLOQUEADO && tabela_processos[i].motivo_bloqueio == LEITURA && console_disponivel() >= 1) {
             tabela_processos[i].quadro[0] = le_console();
-            tabela_processos[i].estado = PRONTO;
+            muda_estado(i, PRONTO);
             tabela_processos[i].motivo_bloqueio = NENHUM;
         }
     }
@@ -360,7 +400,7 @@ void trata_pendencias_escrita(void) {
         if (tabela_processos[i].estado == BLOQUEADO && tabela_processos[i].motivo_bloqueio == ESCRITA && console_pronto_escrita()) {
             escreve_caractere(tabela_processos[i].c_escrita);
             tabela_processos[i].quadro[0] = 1;
-            tabela_processos[i].estado = PRONTO;
+            muda_estado(i, PRONTO);
             tabela_processos[i].motivo_bloqueio = NENHUM;
         }
     }
