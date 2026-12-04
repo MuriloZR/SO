@@ -244,35 +244,9 @@ void restaura_contexto(int idx_tabela, int *quadro) {
 
 // TODO: tratar o caso do idle
 void escolhe_proximo(void) {
-    if (processo_execucao >= 0) {
-        for (int i = 0; i < NUM_PROCESSOS; i++) {
-            int idx;
-            int tmp = processo_execucao + i;
-            if (tmp < NUM_PROCESSOS) {
-                idx = tmp;
-            } else {
-                idx = 0 + (tmp - NUM_PROCESSOS);
-            }
-            if (tabela_processos[idx].estado == EXECUCAO) {
-                return;
-            } else {
-                if (tabela_processos[idx].estado == PRONTO) {
-                    processo_execucao = idx;
-                    muda_estado(idx, EXECUCAO);
-                    return;
-                }
-            }
-        }
-    } else {
-        for (int i = 0; i < NUM_PROCESSOS; i++) {
-            if (tabela_processos[i].estado == PRONTO) {
-                muda_estado(i, EXECUCAO);
-                processo_execucao = i;
-                return;
-            }
-        }
-    }
-    processo_execucao = -1;
+    if (processo_execucao >= 0 && tabela_processos[processo_execucao].estado == EXECUCAO) { return; }
+    processo_execucao = fila_processos[0];
+    muda_estado(processo_execucao, EXECUCAO);
 }
 
 void so_escalona(int *quadro) {

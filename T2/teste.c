@@ -109,11 +109,12 @@ static void reset(void) {
 /* Preenche a entrada idx. O quadro recebe valores reconhecíveis
  * (100*(idx+1) + i), para dar para ver QUAL quadro foi copiado. */
 static void poe(int idx, int pid, int estado) {
+    muda_estado(idx, LIVRE);                      /* se já estava PRONTO, sai da fila (evita duplicata) */
     tabela_processos[idx].pid = pid;
-    tabela_processos[idx].estado = estado;
     for (int i = 0; i < TAM_QUADRO; i++) {
         tabela_processos[idx].quadro[i] = 100 * (idx + 1) + i;
     }
+    muda_estado(idx, estado);                     /* PRONTO entra no fim da fila, na ordem das chamadas */
 }
 
 /* F recebe o "contexto do processo interrompido" (valores 900+i) */
@@ -225,12 +226,31 @@ static void t_escolhe_proximo(void) {
     escolhe_proximo();
     CHECK(processo_execucao == -1);
 
-    /* f. a ordem circular: depois do atual (1) vem o 3, antes do 0 */
+    /* f. quem manda é a ordem de CHEGADA na fila, não o índice na tabela */
     reset();
     poe(1, 2, BLOQUEADO); poe(0, 1, PRONTO); poe(3, 4, PRONTO);
     processo_execucao = 1;
     escolhe_proximo();
+    CHECK(processo_execucao == 0);                 /* 0 ficou pronto antes do 3 */
+    CHECK(tabela_processos[0].estado == EXECUCAO);
+    CHECK(tabela_processos[3].estado == PRONTO);
+
+    /* g. o contrário: o 3 chegou antes do 0, então o 3 vai primeiro */
+    reset();
+    poe(1, 2, BLOQUEADO); poe(3, 4, PRONTO); poe(0, 1, PRONTO);
+    processo_execucao = 1;
+    escolhe_proximo();
     CHECK(processo_execucao == 3);
+    CHECK(fila_processos[0] == 0);                 /* o 0 é o próximo da fila */
+
+    /* h. o atual executando NÃO é substituído (ainda não há quantum) */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    escolhe_proximo();
+    CHECK(processo_execucao == 0);
+    CHECK(tabela_processos[1].estado == PRONTO);
+    CHECK(fila_processos[0] == 1);
 }
 
 static void t_so_escalona(void) {
@@ -800,7 +820,6 @@ static int fila_ok(void) {
     for (int k = 0; k < NUM_PROCESSOS; k++) {
         int idx = fila_processos[k];
         if (idx == -1) { vazio = 1; continue; }
-        printf("%d %d %d %d %d\n", vazio, idx < 0, idx >= NUM_PROCESSOS, vistos[idx], tabela_processos[idx].estado != PRONTO);
         if (vazio) return 0;                              /* buraco na fila */
         if (idx < 0 || idx >= NUM_PROCESSOS) return 0;    /* índice inválido */
         if (vistos[idx]) return 0;                        /* repetido */
