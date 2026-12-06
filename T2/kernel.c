@@ -22,26 +22,40 @@
 
 #define STACK_SIZE 128
 
-#define T_QUANTUM 4
+// TEMPO DE QUANTUM EM TICKS E
+// ESCALA DE PRECISÃO DA PRIORIDADE
+#define T_QUANTUM 16
+#define ESCALA_PRIO 1000
+
+// PERMITE ESCOLHER O ESCALONADOR
+// POR MEIO DE UMA VARIÁVEL GLOBAL
+#define ESCALONADOR_RR 0
+#define ESCALONADOR_PRIO 1
+
+// INT_MAX DO MANCHA
+#define M_INT_MAX 32767
 
 struct Processo {
 // parte 1
     int pid; //
-    int estado;
-    int quadro[TAM_QUADRO];
+    int estado; // PRONTO, EXECUCAO, BLOQUEADO, LIVRE (se a entrada da tabela está livre)
+    int quadro[TAM_QUADRO]; // U: r0-r4, bp, sp, ip; S: sr, s1-s3, cs, cl, ds, dl
 // parte 2
     int motivo_bloqueio; //
     int pid_esperado; // quem ele está esperando quando chama espera_proc
     int c_escrita; // salva o caractere a ser escrito quando ocorre um bloqueio de escrita
 // parte 3
+    int prioridade; // usada pelo escalonador de prioridade
 };
 
 int processo_execucao = -1; // -1 significa nenhum em execução
 struct Processo tabela_processos[NUM_PROCESSOS];
 int pilhas[NUM_PROCESSOS][STACK_SIZE]; // cada processo tem 256 bytes pra trabalhar
-int next_pid = 1;
+int next_pid = PID_INIT;
 int fila_processos[NUM_PROCESSOS];
 int quantum_restante = 0;
+
+int escalonador = ESCALONADOR_PRIO; // controla o escalonador utilizado
 
 // "Processo" idle
 int idle_pilha[TAM_QUADRO];
@@ -163,6 +177,7 @@ int monta_quadro_inicial(int idx_tabela, int pid, int sp, int ip) {
     tabela_processos[idx_tabela].pid = pid;
     for (int i = 0; i < TAM_QUADRO; i++) { tabela_processos[idx_tabela].quadro[i] = 0; } // limpa o quadro do processo antes de alocar um novo processo
     muda_estado(idx_tabela, PRONTO);
+    tabela_processos[idx_tabela].prioridade = ESCALA_PRIO/2;
     tabela_processos[idx_tabela].pid_esperado = 0;
     tabela_processos[idx_tabela].motivo_bloqueio = NENHUM;
     tabela_processos[idx_tabela].quadro[REG_SP] = sp;
@@ -251,7 +266,18 @@ void restaura_contexto(int idx_tabela, int *quadro) {
 // TODO: tratar o caso do idle
 void escolhe_proximo(void) {
     if (processo_execucao >= 0 && tabela_processos[processo_execucao].estado == EXECUCAO) { return; }
-    processo_execucao = fila_processos[0];
+    processo_execucao = -1;
+    if (escalonador == ESCALONADOR_RR) {
+        processo_execucao = fila_processos[0];
+    } else if (escalonador == ESCALONADOR_PRIO) {
+        int menor_prio = M_INT_MAX;
+        for (int i = 0; i < NUM_PROCESSOS && fila_processos[i] != -1; i++) {
+            if (tabela_processos[fila_processos[i]].prioridade < menor_prio) {
+                menor_prio = tabela_processos[fila_processos[i]].prioridade;
+                processo_execucao = fila_processos[i];
+            }
+        }
+    }
     if (processo_execucao >= 0) { quantum_restante = T_QUANTUM; }
     muda_estado(processo_execucao, EXECUCAO);
 }
@@ -264,6 +290,13 @@ void so_escalona(int *quadro) {
     restaura_contexto(processo_execucao, quadro);  // tem verificação para o proc_exe == -1
 }
 
+void atualiza_prio(int idx_tabela) {
+    if (idx_tabela < 0 || idx_tabela >= NUM_PROCESSOS) { return; }
+    int t_exec = T_QUANTUM - quantum_restante;
+    int uso = (t_exec * ESCALA_PRIO) / T_QUANTUM;
+    tabela_processos[idx_tabela].prioridade = (tabela_processos[idx_tabela].prioridade + uso) / 2;
+}
+
 void so_tick(int *quadro) {
     if (processo_execucao >= 0 && tabela_processos[processo_execucao].estado == EXECUCAO) {
         quantum_restante--;
@@ -274,6 +307,7 @@ void so_tick(int *quadro) {
             trata_pendencias_escrita();
             trata_pendencias_leitura();
             muda_estado(processo_execucao, PRONTO);
+            atualiza_prio(processo_execucao);
         }
     }
     so_escalona(quadro);
@@ -352,6 +386,7 @@ void erro_inicializacao(void) {
 
 int bloqueia_processo_atual(int *quadro) {
     if (processo_execucao < 0) { return -1; }
+    atualiza_prio(processo_execucao);
     muda_estado(processo_execucao, BLOQUEADO);
     so_escalona(quadro);
     return quadro[0];
