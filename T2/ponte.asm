@@ -182,7 +182,7 @@ _trampolim_espera_proc:
 so_escalona_trampolim:
         ld      r1, sp
         push    r1
-        call    _f_so_escalona
+        call    _f_so_tick
         add sp, 2
         rete
 

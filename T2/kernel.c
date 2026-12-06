@@ -22,6 +22,8 @@
 
 #define STACK_SIZE 128
 
+#define T_QUANTUM 4
+
 struct Processo {
 // parte 1
     int pid; //
@@ -39,6 +41,7 @@ struct Processo tabela_processos[NUM_PROCESSOS];
 int pilhas[NUM_PROCESSOS][STACK_SIZE]; // cada processo tem 256 bytes pra trabalhar
 int next_pid = 1;
 int fila_processos[NUM_PROCESSOS];
+int quantum_restante = 0;
 
 // "Processo" idle
 int idle_pilha[TAM_QUADRO];
@@ -53,6 +56,7 @@ int monta_quadro_inicial(int idx_tabela, int pid, int sp, int ip);
 void salva_contexto(int idx_tabela, int *quadro);
 void restaura_contexto(int idx_tabela, int *quadro);
 void so_escalona(int *quadro);
+void so_tick(int *quadro); // trata o quantum e chama so_escalona
 
 int inicializa_processos(int *quadro);
 void encerra_processos(void);
@@ -98,7 +102,7 @@ int idx_livre_tabela(void) {
     return -1;
 }
 
-// retorna o idx da tabela de processos que tem o pid do argumento
+// retorna o idx da tabela de processos que tem o pid do argumento,
 // se não existir retorna -1
 int idx_por_pid(int pid) {
     for (int i = 0; i < NUM_PROCESSOS; i++) {
@@ -140,10 +144,11 @@ void muda_estado(int idx_tabela, int estado_novo) {
     if (estado_novo == tabela_processos[idx_tabela].estado) { return; }
     int estado_antigo = tabela_processos[idx_tabela].estado;
     if (estado_antigo == PRONTO) {
-        for (int i = busca_processo_fila(idx_tabela); i >= 0 && i < NUM_PROCESSOS-1; i++) {
+        int i;
+        for (i = busca_processo_fila(idx_tabela); i >= 0 && i < NUM_PROCESSOS-1; i++) {
             fila_processos[i] = fila_processos[i+1];
         }
-        fila_processos[NUM_PROCESSOS-1] = -1;
+        if (i >= 0) { fila_processos[NUM_PROCESSOS-1] = -1; }
     } else if (estado_novo == PRONTO) {
         int idx_livre = idx_livre_fila();
         if (idx_livre < 0) { return; }
@@ -207,12 +212,13 @@ int proc_mata(int pid) {
 // TODO: cuidar a parte de encerrar o sistema quando ocorrer exceção
 int kernel_mata_proc(int pid, int *quadro) {
     if (pid < 1) { return -1; }
+    if (idx_por_pid(pid) == -1) { return -1; }
     if (pid == PID_INIT) { encerra_processos(); return PID_INIT; } // encerra e execução se tentar matar o init
     int ret = 0;
     acorda_esperando(pid);
     // o handler assume que processo_execucao >= 0
     // pois algum processo precisa estar exeutando pra fazer uma chamada
-    if (pid == tabela_processos[processo_execucao].pid) {
+    if (processo_execucao >= 0 && pid == tabela_processos[processo_execucao].pid) {
         ret = proc_morre(quadro);
     } else {
         ret = proc_mata(pid);
@@ -246,6 +252,7 @@ void restaura_contexto(int idx_tabela, int *quadro) {
 void escolhe_proximo(void) {
     if (processo_execucao >= 0 && tabela_processos[processo_execucao].estado == EXECUCAO) { return; }
     processo_execucao = fila_processos[0];
+    if (processo_execucao >= 0) { quantum_restante = T_QUANTUM; }
     muda_estado(processo_execucao, EXECUCAO);
 }
 
@@ -257,6 +264,21 @@ void so_escalona(int *quadro) {
     restaura_contexto(processo_execucao, quadro);  // tem verificação para o proc_exe == -1
 }
 
+void so_tick(int *quadro) {
+    if (processo_execucao >= 0 && tabela_processos[processo_execucao].estado == EXECUCAO) {
+        quantum_restante--;
+        if (quantum_restante <= 0) {
+            // os tratamentos de pendencias são chamados em so_escalona, mas
+            // estão sendo chamadas aqui também para que os processos que já
+            // poderiam estar prontos entrem na fila antes do atual que zerou o quantum
+            trata_pendencias_escrita();
+            trata_pendencias_leitura();
+            muda_estado(processo_execucao, PRONTO);
+        }
+    }
+    so_escalona(quadro);
+}
+
 int inicializa_processos(int *quadro) {
     for (int i = 0; i < NUM_PROCESSOS; i++) {
         libera_entrada(i);
@@ -266,6 +288,7 @@ int inicializa_processos(int *quadro) {
     }
     next_pid = 1;
     processo_execucao = -1;
+    quantum_restante = 0;
     int pid = kernel_cria_proc(init);
     if (pid != PID_INIT) { return -1; }
     so_escalona(quadro);
