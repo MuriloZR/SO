@@ -70,6 +70,7 @@ int monta_quadro_inicial(int idx_tabela, int pid, int sp, int ip);
 void salva_contexto(int idx_tabela, int *quadro);
 void restaura_contexto(int idx_tabela, int *quadro);
 void so_escalona(int *quadro);
+void atualiza_prio(int idx_tabela);
 void so_tick(int *quadro); // trata o quantum e chama so_escalona
 
 int inicializa_processos(int *quadro);
@@ -228,11 +229,9 @@ int proc_mata(int pid) {
 int kernel_mata_proc(int pid, int *quadro) {
     if (pid < 1) { return -1; }
     if (idx_por_pid(pid) == -1) { return -1; }
-    if (pid == PID_INIT) { encerra_processos(); return PID_INIT; } // encerra e execução se tentar matar o init
+    if (pid == PID_INIT) { encerra_processos(); return PID_INIT; } // encerra a execução se tentar matar o init
     int ret = 0;
     acorda_esperando(pid);
-    // o handler assume que processo_execucao >= 0
-    // pois algum processo precisa estar exeutando pra fazer uma chamada
     if (processo_execucao >= 0 && pid == tabela_processos[processo_execucao].pid) {
         ret = proc_morre(quadro);
     } else {
@@ -263,7 +262,6 @@ void restaura_contexto(int idx_tabela, int *quadro) {
     }
 }
 
-// TODO: tratar o caso do idle
 void escolhe_proximo(void) {
     if (processo_execucao >= 0 && tabela_processos[processo_execucao].estado == EXECUCAO) { return; }
     processo_execucao = -1;
@@ -302,7 +300,7 @@ void so_tick(int *quadro) {
         quantum_restante--;
         if (quantum_restante <= 0) {
             // os tratamentos de pendencias são chamados em so_escalona, mas
-            // estão sendo chamadas aqui também para que os processos que já
+            // estão sendo chamados aqui também para que os processos que já
             // poderiam estar prontos entrem na fila antes do atual que zerou o quantum
             trata_pendencias_escrita();
             trata_pendencias_leitura();
@@ -320,7 +318,7 @@ int inicializa_processos(int *quadro) {
     for (int i = 0; i < NUM_PROCESSOS; i++) {
         fila_processos[i] = -1;
     }
-    next_pid = 1;
+    next_pid = PID_INIT;
     processo_execucao = -1;
     quantum_restante = 0;
     int pid = kernel_cria_proc(init);
