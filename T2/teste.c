@@ -54,7 +54,7 @@ void cpu_halt(void) { halt_chamado++; }
 
 /* dublê da escrita na console: no simulador é "outb" em assembly.
  * Guarda tudo o que o kernel "imprimiria", para podermos conferir. */
-static char saida[256];
+static char saida[4096];
 static int saida_n = 0;
 int escreve_caractere(int c) {
     if (saida_n < (int)sizeof saida - 1) {
@@ -62,6 +62,23 @@ int escreve_caractere(int c) {
         saida[saida_n] = '\0';
     }
     return 0x5A5A;   /* o retorno real é lixo (o que sobrou em r0): o kernel não pode usá-lo */
+}
+
+/* dublê de escreve_inteiro (no simulador é bios_imprime_dec): escreve o decimal na mesma saida */
+int escreve_inteiro(int c) {
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d", c);
+    for (char *p = buf; *p; p++) escreve_caractere(*p);
+    return 0;
+}
+
+/* dublê de espera_tecla (no simulador espera uma tecla na porta 2): não bloqueia.
+ * Conta as pausas e guarda em que posição da saída cada uma aconteceu. */
+static int pausas = 0;
+static int pausa_pos[16];
+void espera_tecla(void) {
+    if (pausas < 16) pausa_pos[pausas] = saida_n;
+    pausas++;
 }
 
 /* dublês das rotinas de leitura da BIOS (no simulador são assembly):
@@ -102,8 +119,12 @@ static void reset(void) {
     halt_chamado = 0;
     saida_n = 0;
     saida[0] = '\0';
+    pausas = 0;
+    paginas_metricas = TRUE;
     cons_n = 0; cons_ini = 0; cons_chamadas_le = 0; cons_n_forcado = 0; cons_estado_val = 1;
     for (int i = 0; i < NUM_PROCESSOS; i++) fila_processos[i] = -1;
+    limpa_metricas();
+    quantum_restante = 0;
 }
 
 /* Preenche a entrada idx. O quadro recebe valores reconhecíveis
@@ -951,18 +972,543 @@ static void t_pid_diferente_da_entrada(void) {
     CHECK(tabela_processos[1].quadro[REG_SR] == 0);
 }
 
-/* ---------- exercício seu ---------- */
+
+
 static void t_cria_proc_tabela_cheia(void) {
-    printf("[kernel_cria_proc com a tabela cheia]  (TODO: escreva você)\n");
-    /* Ideia: encha as 8 entradas, guarde next_pid, chame kernel_cria_proc(dummy) e confira
-     *   - que o retorno é -1;
-     *   - que next_pid NÃO mudou (nenhum pid foi gasto à toa).
-     * Dica: reset() e poe() já fazem o trabalho pesado.
-     * Use a função dummy (abaixo), NÃO o init: referenciar o init faria o linker
-     * exigir cria_proc/mata_proc/escreve, que só existem no assembly. */
+    printf("[kernel_cria_proc com a tabela cheia]\n");
+    reset();
+    for (int i = 0; i < NUM_PROCESSOS; i++) CHECK(kernel_cria_proc(dummy) == i + 1);
+    int antes_pid = next_pid, antes_criados = num_processos_criados;
+    CHECK(kernel_cria_proc(dummy) == -1);
+    CHECK(next_pid == antes_pid);                    /* nenhum pid gasto à toa */
+    CHECK(num_processos_criados == antes_criados);   /* nem processo contado   */
 }
 
-int main(void) {
+
+/* =====================================================================
+ * Testes do T2 parte III: quantum, prioridade e métricas
+ * ===================================================================== */
+
+/* avança o relógio n ticks, como se o gancho do relógio disparasse n vezes */
+static void avanca(int n) { for (int i = 0; i < n; i++) so_tick(F); }
+
+/* soma dos tempos de um registro do histórico */
+static int soma_tempos(int pid) {
+    int t = 0;
+    for (int e = 0; e < 4; e++) t += historico_metricas[pid - 1].tempo_total_estado[e];
+    return t;
+}
+
+static void t_overflow_da_prioridade(void) {
+    printf("[prioridade cabe em 16 bits]\n");
+    /* o int do mcc vai até 32767: a conta t_exec*ESCALA_PRIO e (prio+uso) não pode passar disso */
+    CHECK((long)T_QUANTUM * ESCALA_PRIO <= 32767);
+    CHECK(2L * ESCALA_PRIO <= 32767);
+}
+
+static void t_atualiza_prio(void) {
+    printf("[atualiza_prio]\n");
+    reset();
+    poe(0, 1, PRONTO);
+    int ini = ESCALA_PRIO / 2;
+
+    tabela_processos[0].prioridade = ini; quantum_restante = T_QUANTUM;      /* usou 0%   */
+    atualiza_prio(0);
+    CHECK(tabela_processos[0].prioridade == (ini + 0) / 2);
+
+    tabela_processos[0].prioridade = ini; quantum_restante = 0;              /* usou 100% */
+    atualiza_prio(0);
+    CHECK(tabela_processos[0].prioridade == (ini + ESCALA_PRIO) / 2);
+
+    tabela_processos[0].prioridade = ini; quantum_restante = T_QUANTUM / 2;  /* usou 50%  */
+    atualiza_prio(0);
+    CHECK(tabela_processos[0].prioridade == (ini + ESCALA_PRIO / 2) / 2);
+
+    atualiza_prio(-1);                 /* índices inválidos não podem quebrar */
+    atualiza_prio(NUM_PROCESSOS);
+    CHECK(1);
+}
+
+static void t_escolhe_por_prioridade(void) {
+    printf("[escolha por prioridade x round-robin]\n");
+    int salvo = escalonador;
+    for (int e = 0; e < 2; e++) {
+        escalonador = e;
+        reset();
+        poe(0, 1, PRONTO); poe(1, 2, PRONTO); poe(2, 3, PRONTO);
+        tabela_processos[0].prioridade = 800;
+        tabela_processos[1].prioridade = 300;
+        tabela_processos[2].prioridade = 500;
+        poe_F();
+        so_escalona(F);
+        /* RR escolhe a cabeça (0); PRIO escolhe a menor prioridade numérica (1) */
+        CHECK(processo_execucao == (e == ESCALONADOR_PRIO ? 1 : 0));
+        CHECK(quantum_restante == T_QUANTUM);
+        CHECK(fila_ok());
+
+        /* empate: vence quem está antes na fila */
+        reset();
+        poe(0, 1, PRONTO); poe(1, 2, PRONTO);
+        tabela_processos[0].prioridade = 400; tabela_processos[1].prioridade = 400;
+        so_escalona(F);
+        CHECK(processo_execucao == 0);
+    }
+    escalonador = salvo;
+}
+
+static void t_so_tick_quantum(void) {
+    printf("[so_tick: expiração do quantum]\n");
+    int salvo = escalonador;
+    for (int e = 0; e < 2; e++) {
+        escalonador = e;
+        reset();
+        poe(0, 1, PRONTO); poe(1, 2, PRONTO);
+        poe_F();
+        so_escalona(F);
+        CHECK(processo_execucao == 0);
+
+        avanca(T_QUANTUM - 1);
+        CHECK(processo_execucao == 0);
+        CHECK(quantum_restante == 1);
+        CHECK(tempo_total_exec == T_QUANTUM - 1);
+        CHECK(contagem_interrupcoes[RELOGIO] == T_QUANTUM - 1);
+        CHECK(num_preempcoes == 0);
+
+        avanca(1);                                  /* o quantum zera: preempção */
+        CHECK(processo_execucao == 1);
+        CHECK(tabela_processos[0].estado == PRONTO);
+        CHECK(tabela_processos[1].estado == EXECUCAO);
+        CHECK(fila_processos[0] == 0 && fila_processos[1] == -1);
+        CHECK(quantum_restante == T_QUANTUM);
+        CHECK(num_preempcoes == 1);
+        CHECK(tabela_processos[0].num_preempcoes == 1);
+        CHECK(tabela_processos[1].num_preempcoes == 0);
+        for (int i = 0; i < TAM_QUADRO; i++) CHECK(tabela_processos[0].quadro[i] == 100 + i); /* salvou o 0 */
+        for (int i = 0; i < TAM_QUADRO; i++) CHECK(F[i] == 200 + i);                           /* restaurou o 1 */
+
+        avanca(T_QUANTUM);                          /* volta ao 0 (empate de prio => ordem da fila) */
+        CHECK(processo_execucao == 0);
+        CHECK(num_preempcoes == 2);
+        CHECK(fila_ok());
+    }
+    escalonador = salvo;
+}
+
+static void t_so_tick_fila_vazia(void) {
+    printf("[so_tick: único pronto expira o quantum]\n");
+    reset();
+    poe(0, 1, PRONTO);
+    poe_F();
+    so_escalona(F);
+    avanca(T_QUANTUM);
+    /* continua rodando, com quantum novo. DECISÃO ATUAL: a expiração conta como preempção
+     * mesmo sem troca real. Se mudar a decisão, mude estas duas linhas. */
+    CHECK(processo_execucao == 0);
+    CHECK(tabela_processos[0].estado == EXECUCAO);
+    CHECK(quantum_restante == T_QUANTUM);
+    CHECK(num_preempcoes == 1);
+    for (int i = 0; i < TAM_QUADRO; i++) CHECK(F[i] == 100 + i);
+    CHECK(fila_ok());
+}
+
+static void t_so_tick_acordado_e_preemptado(void) {
+    printf("[so_tick: acordado e preemptado no mesmo tique]\n");
+    int salvo = escalonador;
+    for (int e = 0; e < 2; e++) {
+        escalonador = e;
+        reset();
+        poe(0, 1, PRONTO);
+        poe(1, 2, BLOQUEADO); tabela_processos[1].motivo_bloqueio = LEITURA;
+        poe(2, 3, PRONTO);
+        poe_F();
+        so_escalona(F);                              /* fila [0,2]; executa o 0 */
+        CHECK(processo_execucao == 0);
+        avanca(T_QUANTUM - 1);
+        cons_poe("Z");
+        avanca(1);
+        /* as pendências rodam ANTES do rebaixamento: fila [2,1,0] */
+        CHECK(processo_execucao == 2);
+        CHECK(fila_processos[0] == 1 && fila_processos[1] == 0 && fila_processos[2] == -1);
+        CHECK(tabela_processos[1].estado == PRONTO);
+        CHECK(tabela_processos[1].quadro[0] == 'Z');
+        CHECK(fila_ok());
+    }
+    escalonador = salvo;
+}
+
+static void t_so_tick_idle(void) {
+    printf("[so_tick: sem processo (idle)]\n");
+    reset();
+    poe_F();
+    processo_execucao = -1;
+    avanca(3);
+    CHECK(tempo_total_exec == 3);
+    CHECK(tempo_total_ocioso == 3);
+    CHECK(processo_execucao == -1);
+    CHECK(quantum_restante == 0);
+    CHECK(F[REG_IP] == (int)idle_loop);
+    CHECK(F[REG_SP] == (int)&idle_pilha[TAM_QUADRO]);
+
+    /* um leitor bloqueado acorda durante o idle */
+    poe(0, 1, BLOQUEADO); tabela_processos[0].motivo_bloqueio = LEITURA;
+    cons_poe("k");
+    avanca(1);
+    CHECK(tempo_total_ocioso == 4);                  /* o tique começou ocioso */
+    CHECK(processo_execucao == 0);
+    CHECK(F[0] == 'k');
+}
+
+static void t_prioridade_io_vs_cpu(void) {
+    printf("[prioridade: quem bloqueia cedo passa na frente]\n");
+    int salvo = escalonador;
+    for (int e = 0; e < 2; e++) {
+        escalonador = e;
+        reset();
+        poe(0, 1, PRONTO); poe(1, 2, PRONTO); poe(2, 3, PRONTO);   /* A (CPU), B (E/S), C (CPU) */
+        poe_F();
+        so_escalona(F);
+        CHECK(processo_execucao == 0);
+        avanca(T_QUANTUM);                           /* A gasta o quantum todo e sofre preempção */
+        CHECK(processo_execucao == 1);               /* B */
+        avanca(1);
+        kernel_le(F);                                /* B pede entrada, não há nada: bloqueia cedo */
+        CHECK(tabela_processos[1].estado == BLOQUEADO);
+        CHECK(processo_execucao == 2);               /* C */
+        CHECK(tabela_processos[1].prioridade < tabela_processos[0].prioridade);
+
+        cons_poe("x");
+        avanca(T_QUANTUM);                           /* B acorda no 1º tique; C esgota o quantum */
+        CHECK(tabela_processos[1].quadro[0] == 'x');
+        /* fila: [A,B,C]. RR escolhe A. PRIO escolhe B (prio baixa, pois bloqueou cedo). */
+        CHECK(processo_execucao == (e == ESCALONADOR_PRIO ? 1 : 0));
+        CHECK(fila_ok());
+    }
+    escalonador = salvo;
+}
+
+static void t_metricas_muda_estado(void) {
+    printf("[métricas: contabilidade em muda_estado]\n");
+    reset();
+    tempo_total_exec = 5;
+    int pid = kernel_cria_proc(dummy);               /* entrada 0, nasce no tick 5 */
+    struct Processo *p = &tabela_processos[0];
+    CHECK(pid == 1);
+    CHECK(num_processos_criados == 1);
+    CHECK(p->data_criacao == 5);
+    CHECK(p->num_vezes_estado[PRONTO] == 1);
+
+    tempo_total_exec = 8;  muda_estado(0, EXECUCAO);          /* 3 ticks pronto */
+    CHECK(p->tempo_total_estado[PRONTO] == 3);
+    CHECK(p->num_respostas == 0);                             /* 1ª vez: não é "resposta" */
+    tempo_total_exec = 10; muda_estado(0, BLOQUEADO);         /* 2 executando */
+    CHECK(p->tempo_total_estado[EXECUCAO] == 2);
+    tempo_total_exec = 15; muda_estado(0, PRONTO);            /* 5 bloqueado */
+    CHECK(p->tempo_total_estado[BLOQUEADO] == 5);
+    CHECK(p->esperando_resposta == TRUE);
+    tempo_total_exec = 17; muda_estado(0, EXECUCAO);          /* 2 pronto: tempo de resposta */
+    CHECK(p->tempo_total_estado[PRONTO] == 5);
+    CHECK(p->tempo_resposta_total == 2 && p->num_respostas == 1);
+    CHECK(p->esperando_resposta == FALSE);
+    CHECK(p->num_vezes_estado[PRONTO] == 2);
+    CHECK(p->num_vezes_estado[EXECUCAO] == 2);
+    CHECK(p->num_vezes_estado[BLOQUEADO] == 1);
+
+    tempo_total_exec = 20;
+    CHECK(libera_entrada(0) == 1);                            /* devolve o pid que morreu */
+    struct MetricasProcessos *m = &historico_metricas[0];
+    CHECK(m->pid == 1);
+    CHECK(m->tempo_retorno == 15);
+    CHECK(soma_tempos(1) == m->tempo_retorno);                /* invariante */
+    CHECK(m->tempo_total_estado[PRONTO] == 5);
+    CHECK(m->tempo_total_estado[EXECUCAO] == 5);
+    CHECK(m->tempo_total_estado[BLOQUEADO] == 5);
+    CHECK(m->tempo_medio_resposta == 2);
+    CHECK(tabela_processos[0].pid == 0 && tabela_processos[0].estado == LIVRE);
+}
+
+static void t_metricas_sem_resposta(void) {
+    printf("[métricas: processo que nunca bloqueou]\n");
+    reset();
+    kernel_cria_proc(dummy);
+    tempo_total_exec = 4; muda_estado(0, EXECUCAO);
+    tempo_total_exec = 9;
+    libera_entrada(0);                                        /* não pode dividir por zero */
+    CHECK(historico_metricas[0].pid == 1);
+    CHECK(historico_metricas[0].tempo_medio_resposta == 0);
+    CHECK(historico_metricas[0].tempo_retorno == 9);
+    CHECK(soma_tempos(1) == 9);
+}
+
+static void t_metricas_entrada_reaproveitada(void) {
+    printf("[métricas: entrada reaproveitada não herda lixo]\n");
+    reset();
+    kernel_cria_proc(dummy);
+    struct Processo *p = &tabela_processos[0];
+    p->num_preempcoes = 3; p->tempo_total_estado[PRONTO] = 99; p->num_vezes_estado[EXECUCAO] = 7;
+    p->num_respostas = 4; p->tempo_resposta_total = 40; p->esperando_resposta = TRUE;
+    libera_entrada(0);
+
+    tempo_total_exec = 30;
+    int pid = kernel_cria_proc(dummy);                        /* mesma entrada 0, pid novo */
+    CHECK(pid == 2);
+    CHECK(p->data_criacao == 30);
+    CHECK(p->num_preempcoes == 0);
+    for (int e = 0; e < 4; e++) CHECK(p->tempo_total_estado[e] == 0);
+    CHECK(p->num_vezes_estado[EXECUCAO] == 0);
+    CHECK(p->num_vezes_estado[PRONTO] == 1);
+    CHECK(p->num_respostas == 0 && p->tempo_resposta_total == 0 && p->esperando_resposta == FALSE);
+    CHECK(p->tick_ultimo_estado == 30);
+}
+
+static void t_metricas_invariantes(void) {
+    printf("[métricas: invariantes ao longo de uma execução]\n");
+    int salvo = escalonador;
+    for (int e = 0; e < 2; e++) {
+        escalonador = e;
+        /* cenário: A e B competem; A lê da console (bloqueia, idle, acorda) */
+        reset();
+        poe(0, 1, PRONTO);
+        poe_F();
+        so_escalona(F);
+        avanca(1);
+        kernel_le(F);                                /* bloqueia: ninguém pronto => idle */
+        CHECK(processo_execucao == -1);
+        avanca(5);
+        cons_poe("q");
+        avanca(1);                                   /* acorda no idle */
+        CHECK(processo_execucao == 0);
+        avanca(2);
+        encerra_processos();
+        CHECK(halt_chamado == 1);
+        CHECK(todas_livres());
+        CHECK(tempo_total_exec == 9);
+        CHECK(tempo_total_ocioso == 6);
+        CHECK(historico_metricas[0].tempo_retorno == 9);
+        CHECK(soma_tempos(1) == historico_metricas[0].tempo_retorno);
+        CHECK(historico_metricas[0].tempo_total_estado[EXECUCAO] + tempo_total_ocioso == tempo_total_exec);
+        CHECK(historico_metricas[0].tempo_total_estado[BLOQUEADO] == 6);
+        CHECK(strstr(saida, "Fim do S.O.") != NULL);
+
+        /* cenário com preempção: 3 processos, soma de tempos de execução + ocioso = total */
+        reset();
+        poe(0, 1, PRONTO); poe(1, 2, PRONTO); poe(2, 3, PRONTO);
+        poe_F();
+        so_escalona(F);
+        avanca(3 * T_QUANTUM + 4);
+        encerra_processos();
+        int soma_exec = 0;
+        for (int pid = 1; pid <= 3; pid++) {
+            CHECK(historico_metricas[pid - 1].pid == pid);
+            CHECK(historico_metricas[pid - 1].tempo_retorno == tempo_total_exec);
+            CHECK(soma_tempos(pid) == historico_metricas[pid - 1].tempo_retorno);
+            soma_exec += historico_metricas[pid - 1].tempo_total_estado[EXECUCAO];
+        }
+        CHECK(soma_exec + tempo_total_ocioso == tempo_total_exec);
+        CHECK(num_preempcoes == (3 * T_QUANTUM + 4) / T_QUANTUM);   /* uma expiração a cada T_QUANTUM ticks */
+    }
+    escalonador = salvo;
+}
+
+static void t_contagem_syscalls(void) {
+    printf("[contagem de chamadas de sistema]\n");
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    poe_F();
+    int c = contagem_interrupcoes[SYSCALL];
+
+    kernel_escreve('\0', F);        CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* conta mesmo sem fazer nada */
+    kernel_escreve('a', F);         CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;
+    kernel_espera_proc(99, F);      CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* erro também conta */
+    kernel_mata_proc(99, F);        CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;
+    kernel_cria_proc(dummy);        CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* sucesso */
+    for (int i = 0; i < NUM_PROCESSOS; i++) kernel_cria_proc(dummy);
+    c = contagem_interrupcoes[SYSCALL];
+    kernel_cria_proc(dummy);        CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* tabela cheia */
+    cons_poe("a");
+    kernel_le(F);                   CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* com caractere */
+    kernel_le(F);                   CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* bloqueando */
+}
+
+static void t_reinicio_limpa_metricas(void) {
+    printf("[reinício: sobras do boot anterior não vão para o histórico]\n");
+    reset();
+    /* sobras de uma execução anterior (a memória não é zerada no reinício) */
+    poe(2, 5, PRONTO); poe(4, 6, BLOQUEADO); poe(6, MAX_HISTORICO + 4, PRONTO);  /* pid fora do histórico */
+    tempo_total_exec = 123; num_preempcoes = 9; contagem_interrupcoes[RELOGIO] = 77;
+    num_processos_criados = 6;
+    CHECK(inicializa_processos(F) == 0);
+    CHECK(tabela_processos[0].pid == PID_INIT);
+    CHECK(num_processos_criados == 1);                       /* só o init */
+    CHECK(tempo_total_exec == 0 && tempo_total_ocioso == 0 && num_preempcoes == 0);
+    CHECK(contagem_interrupcoes[RELOGIO] == 0);
+    CHECK(contagem_interrupcoes[BOOT] == 1);
+    for (int i = 0; i < MAX_HISTORICO; i++) CHECK(historico_metricas[i].pid == 0);  /* histórico vazio */
+    CHECK(fila_ok());
+}
+
+static void t_historico_limite(void) {
+    printf("[histórico: limites do vetor]\n");
+    /* o último pid que cabe é MAX_HISTORICO (índice MAX_HISTORICO-1) */
+    reset();
+    next_pid = MAX_HISTORICO;
+    int pid = kernel_cria_proc(dummy);
+    CHECK(pid == MAX_HISTORICO);
+    libera_entrada(0);
+    CHECK(historico_metricas[MAX_HISTORICO - 1].pid == MAX_HISTORICO);
+
+    /* o seguinte NÃO cabe: tem que ser ignorado sem escrever fora do vetor */
+    reset();
+    next_pid = MAX_HISTORICO + 1;
+    int g2 = num_processos_criados, g3 = tempo_total_ocioso, g4 = num_preempcoes;
+    int g5 = quantum_restante, g6 = contagem_interrupcoes[0];
+    pid = kernel_cria_proc(dummy);
+    CHECK(pid == MAX_HISTORICO + 1);
+    g2++;
+    libera_entrada(0);
+    CHECK(num_processos_criados == g2);
+    CHECK(tempo_total_ocioso == g3 && num_preempcoes == g4 && quantum_restante == g5);
+    CHECK(contagem_interrupcoes[0] == g6);
+    CHECK(tabela_processos[0].estado == LIVRE && tabela_processos[0].pid == 0);
+}
+
+
+/* =====================================================================
+ * print_metricas: formato, valores, paginação e integração com encerra
+ * ===================================================================== */
+
+static void preenche_hist(int pid, int ret, int pre, int resp, int v0, int v1, int v2, int t0, int t1, int t2) {
+    struct MetricasProcessos *m = &historico_metricas[pid - 1];
+    m->pid = pid; m->tempo_retorno = ret; m->num_preempcoes = pre; m->tempo_medio_resposta = resp;
+    m->num_vezes_estado[PRONTO] = v0; m->num_vezes_estado[EXECUCAO] = v1; m->num_vezes_estado[BLOQUEADO] = v2;
+    m->tempo_total_estado[PRONTO] = t0; m->tempo_total_estado[EXECUCAO] = t1; m->tempo_total_estado[BLOQUEADO] = t2;
+}
+
+static void t_print_metricas_formato(void) {
+    printf("[print_metricas: formato e valores]\n");
+    reset();
+    num_processos_criados = 7; num_preempcoes = 4; tempo_total_exec = 123; tempo_total_ocioso = 9;
+    contagem_interrupcoes[BOOT] = 1; contagem_interrupcoes[SYSCALL] = 31; contagem_interrupcoes[CONSOLE] = 2;
+    contagem_interrupcoes[DISCO] = 0; contagem_interrupcoes[RELOGIO] = 120;
+    preenche_hist(2, 15, 1, 2, 3, 4, 5, 6, 7, 8);
+    preenche_hist(5, 40, 0, 0, 1, 1, 0, 0, 40, 0);
+    print_metricas();
+
+    CHECK(strstr(saida, "=== METRICAS DO S.O. ===") != NULL);
+    CHECK(strstr(saida, "Processos criados: 7  |  Preempcoes: 4\n") != NULL);
+    CHECK(strstr(saida, "Tempo execucao (ticks): 123  |  Tempo ocioso: 9\n") != NULL);
+    CHECK(strstr(saida, "Interrupcoes -> Boot:1 Sys:31 Con:2 Dsk:0 Rel:120 Pag:0\n") != NULL);
+    /* a ordem dos campos P/E/B tem que bater com os estados */
+    CHECK(strstr(saida, "PID 2 | Retorno:15 | Preemp:1 | Resp.Med:2 | Vezes(P/E/B):3/4/5 | Tempo(P/E/B):6/7/8\n") != NULL);
+    CHECK(strstr(saida, "PID 5 | Retorno:40 | Preemp:0 | Resp.Med:0 | Vezes(P/E/B):1/1/0 | Tempo(P/E/B):0/40/0\n") != NULL);
+    CHECK(strstr(saida, "PID 3 ") == NULL && strstr(saida, "PID 1 ") == NULL);   /* só quem tem registro */
+    CHECK(strstr(saida, "PID 2 ") < strstr(saida, "PID 5 "));                    /* em ordem de pid */
+    CHECK(strstr(saida, "Fim do S.O.") != NULL);                                 /* o teste de regressão do init.c */
+    /* uma pausa, depois do bloco geral e antes do primeiro processo */
+    CHECK(pausas == 1);
+    CHECK(saida + pausa_pos[0] <= strstr(saida, "PID 2 "));
+    CHECK(strstr(saida, "-- Pressione") != NULL && strstr(saida, "-- Pressione") < saida + pausa_pos[0]);
+}
+
+static void t_print_metricas_paginacao(void) {
+    printf("[print_metricas: paginação de 4 em 4]\n");
+    int n_proc[]  = { 0, 1, 4, 5, 8, 9, 16 };
+    int esperado[] = { 1, 1, 1, 2, 2, 3, 4 };    /* 1 pausa geral + 1 a cada 4, menos depois do último */
+    for (int k = 0; k < 7; k++) {
+        reset();
+        for (int pid = 1; pid <= n_proc[k]; pid++) preenche_hist(pid, pid, 0, 0, 1, 1, 0, 0, pid, 0);
+        print_metricas();
+        CHECK(pausas == esperado[k]);
+        CHECK(strstr(saida, "Fim do S.O.") != NULL);
+        for (int pid = 1; pid <= n_proc[k]; pid++) {     /* ninguém some entre as páginas */
+            char buf[32]; snprintf(buf, sizeof buf, "PID %d |", pid);
+            CHECK(strstr(saida, buf) != NULL);
+        }
+    }
+    /* a segunda pausa cai entre o 4º e o 5º processo */
+    reset();
+    for (int pid = 1; pid <= 5; pid++) preenche_hist(pid, pid, 0, 0, 1, 1, 0, 0, pid, 0);
+    print_metricas();
+    CHECK(pausas == 2);
+    CHECK(strstr(saida, "PID 4 |") < saida + pausa_pos[1]);
+    CHECK(saida + pausa_pos[1] <= strstr(saida, "PID 5 |"));
+    /* registros vazios no meio do vetor são pulados e não contam para a página */
+    reset();
+    preenche_hist(1, 1, 0, 0, 1, 1, 0, 0, 1, 0);
+    preenche_hist(9, 9, 0, 0, 1, 1, 0, 0, 9, 0);
+    print_metricas();
+    CHECK(pausas == 1);
+}
+
+static void t_print_metricas_pelo_encerra(void) {
+    printf("[print_metricas: chamado por encerra_processos com dados reais]\n");
+    reset();
+    for (int i = 0; i < 3; i++) CHECK(kernel_cria_proc(dummy) == i + 1);
+    so_escalona(F);
+    avanca(3 * T_QUANTUM + 4);
+    int total_ticks = tempo_total_exec;
+    encerra_processos();
+    CHECK(halt_chamado == 1);
+    CHECK(pausas == 1);                                   /* 3 processos: cabem numa página */
+    char esperado[64];
+    snprintf(esperado, sizeof esperado, "Processos criados: 3  |  Preempcoes: %d\n", num_preempcoes);
+    CHECK(strstr(saida, esperado) != NULL);
+    snprintf(esperado, sizeof esperado, "Tempo execucao (ticks): %d  |  Tempo ocioso: 0\n", total_ticks);
+    CHECK(strstr(saida, esperado) != NULL);
+    snprintf(esperado, sizeof esperado, "Rel:%d ", total_ticks);
+    CHECK(strstr(saida, esperado) != NULL);               /* um tique do relógio por avanca() */
+    for (int pid = 1; pid <= 3; pid++) {
+        snprintf(esperado, sizeof esperado, "PID %d | Retorno:%d |", pid, total_ticks);
+        CHECK(strstr(saida, esperado) != NULL);
+    }
+    CHECK(strstr(saida, "Fim do S.O.") != NULL);
+    CHECK(todas_livres());
+}
+
+
+static void t_print_metricas_sem_paginacao(void) {
+    printf("[print_metricas: paginas_metricas desligada]\n");
+    int n_proc[] = { 0, 1, 4, 5, 9, 16 };
+    for (int k = 0; k < 6; k++) {
+        reset();
+        paginas_metricas = FALSE;
+        for (int pid = 1; pid <= n_proc[k]; pid++) preenche_hist(pid, pid, 0, 0, 1, 1, 0, 0, pid, 0);
+        print_metricas();
+        CHECK(pausas == 0);                                   /* nunca espera tecla */
+        CHECK(strstr(saida, "Pressione") == NULL);
+        CHECK(strstr(saida, "Mais processos") == NULL);
+        CHECK(strstr(saida, "=== METRICAS DO S.O. ===") != NULL);
+        CHECK(strstr(saida, "Interrupcoes ->") != NULL);
+        CHECK(strstr(saida, "Fim do S.O.") != NULL);
+        for (int pid = 1; pid <= n_proc[k]; pid++) {          /* a lista sai inteira, de uma vez */
+            char buf[32]; snprintf(buf, sizeof buf, "PID %d |", pid);
+            CHECK(strstr(saida, buf) != NULL);
+        }
+    }
+
+    /* pelo caminho real de encerramento, também sem esperar */
+    reset();
+    paginas_metricas = FALSE;
+    for (int i = 0; i < 6; i++) kernel_cria_proc(dummy);
+    so_escalona(F);
+    avanca(2 * T_QUANTUM);
+    encerra_processos();
+    CHECK(halt_chamado == 1);
+    CHECK(pausas == 0);
+    for (int pid = 1; pid <= 6; pid++) {
+        char buf[32]; snprintf(buf, sizeof buf, "PID %d |", pid);
+        CHECK(strstr(saida, buf) != NULL);
+    }
+
+    /* o padrão (ligada) volta a pausar: a flag não "vaza" entre execuções */
+    reset();
+    CHECK(paginas_metricas == TRUE);
+    preenche_hist(1, 1, 0, 0, 1, 1, 0, 0, 1, 0);
+    print_metricas();
+    CHECK(pausas == 1);
+}
+
+static void suite_legada(void) {
     t_tabela_e_pid();
     t_libera_entrada();
     t_monta_quadro_inicial();
@@ -981,6 +1527,38 @@ int main(void) {
     t_pid_diferente_da_entrada();
     t_fila();
     t_cria_proc_tabela_cheia();
+}
+
+int main(void) {
+    /* a lógica de processos/estados/fila vale para QUALQUER escalonador:
+     * roda a suíte antiga nos dois (com prioridades iguais, PRIO desempata pela fila) */
+    int esc[2] = { ESCALONADOR_RR, ESCALONADOR_PRIO };
+    for (int k = 0; k < 2; k++) {
+        escalonador = esc[k];
+        printf("\n===== suíte base com %s =====\n", k == 0 ? "ROUND-ROBIN" : "PRIORIDADE");
+        suite_legada();
+    }
+
+    printf("\n===== quantum, prioridade e métricas =====\n");
+    t_overflow_da_prioridade();
+    t_atualiza_prio();
+    t_escolhe_por_prioridade();
+    t_so_tick_quantum();
+    t_so_tick_fila_vazia();
+    t_so_tick_acordado_e_preemptado();
+    t_so_tick_idle();
+    t_prioridade_io_vs_cpu();
+    t_metricas_muda_estado();
+    t_metricas_sem_resposta();
+    t_metricas_entrada_reaproveitada();
+    t_metricas_invariantes();
+    t_contagem_syscalls();
+    t_reinicio_limpa_metricas();
+    t_historico_limite();
+    t_print_metricas_formato();
+    t_print_metricas_paginacao();
+    t_print_metricas_pelo_encerra();
+    t_print_metricas_sem_paginacao();
 
     printf("\n%d verificacoes, %d falha(s)\n", total, falhas);
     return falhas ? 1 : 0;

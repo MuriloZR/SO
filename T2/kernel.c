@@ -35,6 +35,22 @@
 // INT_MAX DO MANCHA
 #define M_INT_MAX 32767
 
+#define NUM_INTERRUPCOES 16
+
+// MÁXIMO DE PROCESSOS NO HISTÓRICO
+#define MAX_HISTORICO 16
+
+#define TRUE 1
+#define FALSE 0
+
+// DEFINES DE INTERRUPÇÕES, PRA USAR COMO ÍNDICE NO VETOR DE CONTAGEM
+#define BOOT 0
+#define AUSENCIA_QUADRO 5
+#define SYSCALL 7
+#define CONSOLE 8
+#define DISCO 9
+#define RELOGIO 10
+
 struct Processo {
 // parte 1
     int pid; //
@@ -46,6 +62,25 @@ struct Processo {
     int c_escrita; // salva o caractere a ser escrito quando ocorre um bloqueio de escrita
 // parte 3
     int prioridade; // usada pelo escalonador de prioridade
+    // Métricas.
+    // Quando o processo morre, são colocadas na struct MetricasProcessos
+    int data_criacao; // tick no qual foi criado
+    int num_preempcoes;
+    int num_vezes_estado[4]; // usar os defines de estados pra acessar as posições
+    int tempo_total_estado[4]; // usar os defines de estados pra acessar as posições
+    int tick_ultimo_estado;
+    int esperando_resposta;
+    int tempo_resposta_total;
+    int num_respostas;
+};
+
+struct MetricasProcessos {
+    int pid; // processo que a métrica referencia
+    int tempo_retorno; // tempo de vida do processo
+    int num_preempcoes;
+    int num_vezes_estado[4]; // usar os defines pra acessar as posições
+    int tempo_total_estado[4]; // usar os defines pra acessar as posições
+    int tempo_medio_resposta;
 };
 
 int processo_execucao = -1; // -1 significa nenhum em execução
@@ -56,6 +91,16 @@ int fila_processos[NUM_PROCESSOS];
 int quantum_restante = 0;
 
 int escalonador = ESCALONADOR_PRIO; // controla o escalonador utilizado
+
+// métricas
+int num_processos_criados = 0;
+int tempo_total_exec = 0;
+int tempo_total_ocioso = 0;
+int contagem_interrupcoes[NUM_INTERRUPCOES];
+int num_preempcoes = 0;
+struct MetricasProcessos historico_metricas[MAX_HISTORICO];
+
+int paginas_metricas = TRUE;
 
 // "Processo" idle
 int idle_pilha[TAM_QUADRO];
@@ -89,10 +134,12 @@ int kernel_espera_proc(int pid, int *quadro);
 void init(void);
 
 // auxiliares definidas em ponte.asm
+int escreve_inteiro(int c); // escreve um inteiro usando a bios
 int escreve_caractere(int c); // escreve um caractere usando a bios
 int console_disponivel(void); // retorna o número de caracteres no console
 int le_console(void); // le o primeiro caractere do console
 int console_estado(void); // retorna o valor da porta de estado do console
+void espera_tecla(void);
 
 // trata o retorno de console_estado()
 int console_pronto_escrita(void);
@@ -156,8 +203,9 @@ int idx_livre_fila(void) {
 
 void muda_estado(int idx_tabela, int estado_novo) {
     if (idx_tabela < 0 || idx_tabela >= NUM_PROCESSOS) { return; }
-    if (estado_novo == tabela_processos[idx_tabela].estado) { return; }
-    int estado_antigo = tabela_processos[idx_tabela].estado;
+    struct Processo *target = &tabela_processos[idx_tabela];
+    if (estado_novo == target->estado) { return; }
+    int estado_antigo = target->estado;
     if (estado_antigo == PRONTO) {
         int i;
         for (i = busca_processo_fila(idx_tabela); i >= 0 && i < NUM_PROCESSOS-1; i++) {
@@ -169,6 +217,22 @@ void muda_estado(int idx_tabela, int estado_novo) {
         if (idx_livre < 0) { return; }
         fila_processos[idx_livre] = idx_tabela;
     }
+    if (estado_antigo != LIVRE) {
+        int delta = tempo_total_exec - target->tick_ultimo_estado;
+        target->tempo_total_estado[estado_antigo] += delta;
+        if (estado_antigo == PRONTO && estado_novo == EXECUCAO && tabela_processos[idx_tabela].esperando_resposta) {
+            target->tempo_resposta_total += delta;
+            target->num_respostas++;
+            target->esperando_resposta = FALSE;
+        }
+    }
+    if (estado_antigo == BLOQUEADO && estado_novo == PRONTO) {
+        target->esperando_resposta = TRUE;
+    }
+    target->tick_ultimo_estado = tempo_total_exec;
+    if (estado_novo != LIVRE) {
+        target->num_vezes_estado[estado_novo]++;
+    }
     tabela_processos[idx_tabela].estado = estado_novo;
 }
 
@@ -177,14 +241,25 @@ int monta_quadro_inicial(int idx_tabela, int pid, int sp, int ip) {
     if (pid < 1 || idx_tabela < 0 || idx_tabela >= NUM_PROCESSOS) { return -1; }
     tabela_processos[idx_tabela].pid = pid;
     for (int i = 0; i < TAM_QUADRO; i++) { tabela_processos[idx_tabela].quadro[i] = 0; } // limpa o quadro do processo antes de alocar um novo processo
+    struct Processo *target = &tabela_processos[idx_tabela]; // cansei de escrever tabela_processos[idx_tabela]
+    target->prioridade = ESCALA_PRIO/2;
+    target->pid_esperado = 0;
+    target->motivo_bloqueio = NENHUM;
+    target->quadro[REG_SP] = sp;
+    target->quadro[REG_IP] = ip;
+    target->quadro[REG_SR] = 0x0000; // já habilita as interrupções
+    // métricas
+    target->data_criacao = tempo_total_exec;
+    target->num_preempcoes = 0;
+    for (int i = 0; i < 4; i++) {
+        target->num_vezes_estado[i] = 0;
+        target->tempo_total_estado[i] = 0;
+    }
+    target->tick_ultimo_estado = tempo_total_exec;
+    target->esperando_resposta = FALSE;
+    target->tempo_resposta_total = 0;
+    target->num_respostas = 0;
     muda_estado(idx_tabela, PRONTO);
-    tabela_processos[idx_tabela].prioridade = ESCALA_PRIO/2;
-    tabela_processos[idx_tabela].pid_esperado = 0;
-    tabela_processos[idx_tabela].motivo_bloqueio = NENHUM;
-    tabela_processos[idx_tabela].quadro[REG_SP] = sp;
-    tabela_processos[idx_tabela].quadro[REG_IP] = ip;
-    tabela_processos[idx_tabela].quadro[REG_SR] = 0x0000; // já habilita as interrupções
-
     return 0;
 }
 
@@ -192,20 +267,59 @@ int monta_quadro_inicial(int idx_tabela, int pid, int sp, int ip) {
 // retorna o pid do processo criado em sucesso
 // retorna -1 em caso de falha
 int kernel_cria_proc(void (*entry)(void)) {
+    contagem_interrupcoes[SYSCALL]++;
     int idx_tabela = idx_livre_tabela();
     if (idx_tabela < 0) { return -1; }
     int pid = pid_gen();
     if (pid < 1) { return -1; }
     if (monta_quadro_inicial(idx_tabela, pid, (int)&pilhas[idx_tabela][STACK_SIZE], (int)entry) < 0) { return -1; }
+    num_processos_criados++;
     return pid;
 }
 
 // marca uma entrada da tabela de processos como livre
 int libera_entrada(int idx_morto) {
-    int pid_morto = tabela_processos[idx_morto].pid;
-    tabela_processos[idx_morto].pid = 0;
     muda_estado(idx_morto, LIVRE);
+    int pid_morto = tabela_processos[idx_morto].pid;
+    if (pid_morto > 0 && pid_morto <= MAX_HISTORICO) {
+        struct Processo *p = &tabela_processos[idx_morto];
+        struct MetricasProcessos *m = &historico_metricas[pid_morto-1];
+        m->pid = p->pid;
+        m->tempo_retorno = tempo_total_exec - p->data_criacao;
+        m->num_preempcoes = p->num_preempcoes;
+        for (int i = 0; i < 4; i++) {
+            m->num_vezes_estado[i] = p->num_vezes_estado[i];
+            m->tempo_total_estado[i] = p->tempo_total_estado[i];
+        }
+        if (p->num_respostas > 0) {
+            m->tempo_medio_resposta = p->tempo_resposta_total/p->num_respostas;
+        } else {
+            m->tempo_medio_resposta = 0;
+        }
+    }
+    tabela_processos[idx_morto].pid = 0;
     return pid_morto;
+}
+
+void limpa_metricas() {
+    num_processos_criados = 0;
+    tempo_total_exec = 0;
+    tempo_total_ocioso = 0;
+    for (int i = 0; i < 16; i++) {
+        contagem_interrupcoes[i] = 0;
+    }
+    num_preempcoes = 0;
+    // zera o histórico de processos
+    for (int i = 0; i < MAX_HISTORICO; i++) {
+        historico_metricas[i].pid = 0;
+        historico_metricas[i].tempo_retorno = 0;
+        historico_metricas[i].num_preempcoes = 0;
+        for (int j = 0; j < 4; j++) {
+            historico_metricas[i].num_vezes_estado[j] = 0;
+            historico_metricas[i].tempo_total_estado[j] = 0;
+        }
+        historico_metricas[i].tempo_medio_resposta = 0;
+    }
 }
 
 // quando um processo faz a chamada de matar o processo nele mesmo
@@ -227,6 +341,7 @@ int proc_mata(int pid) {
 
 // TODO: cuidar a parte de encerrar o sistema quando ocorrer exceção
 int kernel_mata_proc(int pid, int *quadro) {
+    contagem_interrupcoes[SYSCALL]++;
     if (pid < 1) { return -1; }
     if (idx_por_pid(pid) == -1) { return -1; }
     if (pid == PID_INIT) { encerra_processos(); return PID_INIT; } // encerra a execução se tentar matar o init
@@ -296,6 +411,9 @@ void atualiza_prio(int idx_tabela) {
 }
 
 void so_tick(int *quadro) {
+    tempo_total_exec++;
+    contagem_interrupcoes[RELOGIO]++;
+    if (processo_execucao < 0) { tempo_total_ocioso++; }
     if (processo_execucao >= 0 && tabela_processos[processo_execucao].estado == EXECUCAO) {
         quantum_restante--;
         if (quantum_restante <= 0) {
@@ -304,6 +422,8 @@ void so_tick(int *quadro) {
             // poderiam estar prontos entrem na fila antes do atual que zerou o quantum
             trata_pendencias_escrita();
             trata_pendencias_leitura();
+            num_preempcoes++;
+            tabela_processos[processo_execucao].num_preempcoes++;
             muda_estado(processo_execucao, PRONTO);
             atualiza_prio(processo_execucao);
         }
@@ -321,17 +441,105 @@ int inicializa_processos(int *quadro) {
     next_pid = PID_INIT;
     processo_execucao = -1;
     quantum_restante = 0;
+    limpa_metricas();
+    contagem_interrupcoes[BOOT] = 1;
     int pid = kernel_cria_proc(init);
     if (pid != PID_INIT) { return -1; }
     so_escalona(quadro);
     return 0;
 }
 
-// ainda não tem metricas reais
 void print_metricas(void) {
+    int processos_por_pagina = 4; // o máximo que cabe no console é 5
+    // Etapa 1: Métricas gerais do S.O. (4 linhas + 1 de pausa = 5 linhas)
     escreve_caractere('\n');
-    kernel_puts("Fim do S.O.");
+    kernel_puts("=== METRICAS DO S.O. ===\n");
+
+    kernel_puts("Processos criados: ");
+    escreve_inteiro(num_processos_criados);
+    kernel_puts("  |  Preempcoes: ");
+    escreve_inteiro(num_preempcoes);
     escreve_caractere('\n');
+
+    kernel_puts("Tempo execucao (ticks): ");
+    escreve_inteiro(tempo_total_exec);
+    kernel_puts("  |  Tempo ocioso: ");
+    escreve_inteiro(tempo_total_ocioso);
+    escreve_caractere('\n');
+
+    kernel_puts("Interrupcoes -> Boot:");
+    escreve_inteiro(contagem_interrupcoes[BOOT]);
+    kernel_puts(" Sys:");
+    escreve_inteiro(contagem_interrupcoes[SYSCALL]);
+    kernel_puts(" Con:");
+    escreve_inteiro(contagem_interrupcoes[CONSOLE]);
+    kernel_puts(" Dsk:");
+    escreve_inteiro(contagem_interrupcoes[DISCO]);
+    kernel_puts(" Rel:");
+    escreve_inteiro(contagem_interrupcoes[RELOGIO]);
+    // a BIOS para o sistema em qualquer exceção
+    kernel_puts(" Pag:");
+    escreve_inteiro(contagem_interrupcoes[AUSENCIA_QUADRO]);
+    escreve_caractere('\n');
+
+    if (paginas_metricas) {
+        kernel_puts("-- Pressione E+<Enter> para ver processos --");
+        espera_tecla();
+        escreve_caractere('\n');
+    }
+
+    // Etapa 2: Métricas por processo (até 4 por tela + 1 linha de rodapé)
+    int total_procs = 0;
+    for (int i = 0; i < MAX_HISTORICO; i++) {
+        if (historico_metricas[i].pid > 0) {
+            total_procs++;
+        }
+    }
+
+    int impressos = 0;
+    int na_pagina = 0;
+    for (int i = 0; i < MAX_HISTORICO; i++) {
+        if (historico_metricas[i].pid <= 0) { continue; }
+        struct MetricasProcessos *m = &historico_metricas[i];
+
+        kernel_puts("PID ");
+        escreve_inteiro(m->pid);
+        kernel_puts(" | Retorno:");
+        escreve_inteiro(m->tempo_retorno);
+        kernel_puts(" | Preemp:");
+        escreve_inteiro(m->num_preempcoes);
+        // Reposta média de um processo que nunca bloqueou e
+        // de um que escalonou direto serão 0
+        kernel_puts(" | Resp.Med:");
+        escreve_inteiro(m->tempo_medio_resposta);
+        kernel_puts(" | Vezes(P/E/B):");
+        escreve_inteiro(m->num_vezes_estado[PRONTO]);
+        escreve_caractere('/');
+        escreve_inteiro(m->num_vezes_estado[EXECUCAO]);
+        escreve_caractere('/');
+        escreve_inteiro(m->num_vezes_estado[BLOQUEADO]);
+        kernel_puts(" | Tempo(P/E/B):");
+        escreve_inteiro(m->tempo_total_estado[PRONTO]);
+        escreve_caractere('/');
+        escreve_inteiro(m->tempo_total_estado[EXECUCAO]);
+        escreve_caractere('/');
+        escreve_inteiro(m->tempo_total_estado[BLOQUEADO]);
+        escreve_caractere('\n');
+
+        impressos++;
+        na_pagina++;
+
+        if (paginas_metricas) {
+            if ((na_pagina == processos_por_pagina || na_pagina >= 5) && impressos < total_procs) {
+                kernel_puts("-- Mais processos: E+<Enter> para continuar --");
+                espera_tecla();
+                escreve_caractere('\n');
+                na_pagina = 0;
+            }
+        }
+    }
+
+    kernel_puts("=== Fim do S.O. (fim da lista de processos) ===");
 }
 
 // mata todos os processos e para a cpu
@@ -346,6 +554,7 @@ void encerra_processos(void) {
 }
 
 int kernel_escreve(int c, int *quadro) {
+    contagem_interrupcoes[SYSCALL]++;
     if (c == '\0') { return 0; }
     if (!console_pronto_escrita()) {
         if (processo_execucao < 0) { return -1; }
@@ -368,6 +577,7 @@ void kernel_puts(char *s) {
 
 int kernel_le(int *quadro) {
     int contagem = console_disponivel();
+    contagem_interrupcoes[SYSCALL]++;
     if (contagem < 1) {
         if (processo_execucao < 0) { return -1; }
         tabela_processos[processo_execucao].motivo_bloqueio = LEITURA;
@@ -391,6 +601,7 @@ int bloqueia_processo_atual(int *quadro) {
 }
 
 int kernel_espera_proc(int pid, int *quadro) {
+    contagem_interrupcoes[SYSCALL]++;
     if (processo_execucao < 0 || pid == tabela_processos[processo_execucao].pid ||  pid < 1 || idx_por_pid(pid) < 0) { return -1; }
     tabela_processos[processo_execucao].pid_esperado = pid;
     tabela_processos[processo_execucao].motivo_bloqueio = ESPERA;
