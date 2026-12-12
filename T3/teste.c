@@ -25,7 +25,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define TESTE   /* kernel.c não define mem_ptr: ela é um dublê, abaixo */
+#define TESTE_NO_COMPUTADOR   /* kernel.c não define mem_ptr: ela é um dublê, abaixo */
 #include "kernel.c"   /* <-- ajuste o nome do seu arquivo, se preciso */
 
 /* Se o seu kernel.c ainda não define PID_INIT, os cenários do init vão falhar
@@ -1429,17 +1429,22 @@ static void t_print_metricas_formato(void) {
     num_processos_criados = 7; num_preempcoes = 4; tempo_total_exec = 123; tempo_total_ocioso = 9;
     contagem_interrupcoes[BOOT] = 1; contagem_interrupcoes[SYSCALL] = 31; contagem_interrupcoes[CONSOLE] = 2;
     contagem_interrupcoes[DISCO] = 0; contagem_interrupcoes[RELOGIO] = 120;
+    contagem_interrupcoes[VIOLACAO_SEGMENTO] = 1; contagem_interrupcoes[AUSENCIA_QUADRO] = 3;
+    num_faltas_pagina = 2;
     preenche_hist(2, 15, 1, 2, 3, 4, 5, 6, 7, 8);
+    historico_metricas[1].faltas_pagina = 4;
     preenche_hist(5, 40, 0, 0, 1, 1, 0, 0, 40, 0);
     print_metricas();
 
     CHECK(strstr(saida, "=== METRICAS DO S.O. ===") != NULL);
     CHECK(strstr(saida, "Processos criados: 7  |  Preempcoes: 4\n") != NULL);
     CHECK(strstr(saida, "Tempo execucao (ticks): 123  |  Tempo ocioso: 9\n") != NULL);
-    CHECK(strstr(saida, "Interrupcoes -> Boot:1 Sys:31 Con:2 Dsk:0 Rel:120 Pag:0\n") != NULL);
+    CHECK(strstr(saida, "Interrupcoes -> Boot:1 Sys:31 Con:2 Dsk:0 Rel:120\n") != NULL);
+    CHECK(strstr(saida, "Excecoes -> Seg:1 Priv:0 Div0:0 Ileg:0 Pag:3\n") != NULL);
+    CHECK(strstr(saida, "Memoria -> Quadros livres:108 de 108 | Faltas de pagina atendidas:2\n") != NULL);
     /* a ordem dos campos P/E/B tem que bater com os estados */
-    CHECK(strstr(saida, "PID 2 | Retorno:15 | Preemp:1 | Resp.Med:2 | Vezes(P/E/B):3/4/5 | Tempo(P/E/B):6/7/8\n") != NULL);
-    CHECK(strstr(saida, "PID 5 | Retorno:40 | Preemp:0 | Resp.Med:0 | Vezes(P/E/B):1/1/0 | Tempo(P/E/B):0/40/0\n") != NULL);
+    CHECK(strstr(saida, "PID 2 | Retorno:15 | Preemp:1 | Resp.Med:2 | Vezes(P/E/B):3/4/5 | Tempo(P/E/B):6/7/8 | Faltas:4\n") != NULL);
+    CHECK(strstr(saida, "PID 5 | Retorno:40 | Preemp:0 | Resp.Med:0 | Vezes(P/E/B):1/1/0 | Tempo(P/E/B):0/40/0 | Faltas:0\n") != NULL);
     CHECK(strstr(saida, "PID 3 ") == NULL && strstr(saida, "PID 1 ") == NULL);   /* só quem tem registro */
     CHECK(strstr(saida, "PID 2 ") < strstr(saida, "PID 5 "));                    /* em ordem de pid */
     CHECK(strstr(saida, "Fim do S.O.") != NULL);                                 /* o teste de regressão do init.c */
@@ -1494,7 +1499,7 @@ static void t_print_metricas_pelo_encerra(void) {
     CHECK(strstr(saida, esperado) != NULL);
     snprintf(esperado, sizeof esperado, "Tempo execucao (ticks): %d  |  Tempo ocioso: 0\n", total_ticks);
     CHECK(strstr(saida, esperado) != NULL);
-    snprintf(esperado, sizeof esperado, "Rel:%d ", total_ticks);
+    snprintf(esperado, sizeof esperado, "Rel:%d\n", total_ticks);
     CHECK(strstr(saida, esperado) != NULL);               /* um tique do relógio por avanca() */
     for (int pid = 1; pid <= 3; pid++) {
         snprintf(esperado, sizeof esperado, "PID %d | Retorno:%d |", pid, total_ticks);
@@ -1553,7 +1558,8 @@ static void t_print_metricas_sem_paginacao(void) {
  * ===================================================================== */
 
 /* quantos quadros o programa pede: 1 (tabela) + código + (código + 1) de dados */
-static int quadros_do_programa(int paginas_codigo) { return 1 + paginas_codigo + paginas_codigo + 1; }
+/* na criação: 1 (tabela) + 1 (só a página 0 do código) + (paginas_codigo + 1) de dados */
+static int quadros_do_programa(int paginas_codigo) { return 1 + 1 + (paginas_codigo + 1); }
 
 static int *pt_do_processo(int idx) { return mem_sim[tabela_processos[idx].pt]; }
 
@@ -1572,21 +1578,22 @@ static void t_cria_proc_paginado(void) {
     CHECK(p->quadro[REG_SP] == 3 * TAM_QUADRO_MEM);           /* topo da 3ª página de dados (a de pilha) */
 
     int *pt = pt_do_processo(0);
-    CHECK(pt_tipo(pt[0]) == PAG_LEITURA && pt_tipo(pt[1]) == PAG_LEITURA);
+    CHECK(pt_tipo(pt[0]) == PAG_LEITURA);
+    CHECK(pt_tipo(pt[1]) == PAG_AUSENTE);                     /* parte II: a página 1 só vem se for usada */
     CHECK(pt_tipo(pt[2]) == PAG_AUSENTE);                     /* além do código: ausente */
+    CHECK(p->paginas_codigo == 2 && p->faltas_pagina == 0);
     for (int i = 0; i < 3; i++) CHECK(pt_tipo(pt[PT_DADOS_BASE + i]) == PAG_ESCRITA_MOD);
     CHECK(pt_tipo(pt[PT_DADOS_BASE + 3]) == PAG_AUSENTE);
     int n_mapeadas = 0;
     for (int i = 0; i < PT_ENTRADAS; i++) if (pt_tipo(pt[i]) != PAG_AUSENTE) n_mapeadas++;
-    CHECK(n_mapeadas == 6);                                   /* 2 de código + 3 de dados + o alias só leitura */
+    CHECK(n_mapeadas == 5);                                   /* 1 de código + 3 de dados + o alias só leitura */
     CHECK(pt_tipo(pt[PT_DADOS_BASE + PAGINA_SO_LEITURA]) == PAG_LEITURA);
     CHECK(pt_quadro(pt[PT_DADOS_BASE + PAGINA_SO_LEITURA]) == pt_quadro(pt[0]));   /* é o mesmo quadro do código */
 
     /* o código veio do disco: setor 0 e setor 1 da trilha do programa */
-    CHECK(disco_leituras == 2);
+    CHECK(disco_leituras == 1);                               /* só a página 0 */
     CHECK(mem_ptr(pt_quadro(pt[0]))[0] == 600);               /* cabeçalho: tamanho do módulo */
     CHECK(mem_ptr(pt_quadro(pt[0]))[1] == PROG_INIT * 100 + 0 + 1);
-    CHECK(mem_ptr(pt_quadro(pt[1]))[1] == PROG_INIT * 100 + 1 + 1);
     /* os dados começam zerados (o simulador não zera a memória: o kernel tem que zerar) */
     for (int i = 0; i < 3; i++) {
         int *d = mem_ptr(pt_quadro(pt[PT_DADOS_BASE + i]));
@@ -1672,7 +1679,7 @@ static void t_cria_proc_erros(void) {
     CHECK(kernel_cria_proc(PROG_CONTADOR) == -1);             /* e agora não sobra nada */
     CHECK(quadros_alocados == quadros_do_programa(2) && next_pid == 2);
     /* erro de leitura do disco, na 1ª e na 2ª página */
-    for (int falha = 1; falha <= 2; falha++) {
+    for (int falha = 1; falha <= 1; falha++) {      /* na criação só há uma leitura */
         reset();
         disco_falha_na_leitura = falha;
         CHECK(kernel_cria_proc(PROG_INIT) == -1);
@@ -1838,6 +1845,159 @@ static void t_fim_da_imagem_protege_o_kernel(void) {
     }
 }
 
+
+/* =====================================================================
+ * T3 parte II: carga do código por demanda
+ * ===================================================================== */
+
+static int paginas_de_codigo_presentes(int idx) {
+    int *pt = pt_do_processo(idx);
+    int n = 0;
+    for (int i = 0; i < PT_DADOS_BASE; i++) if (pt_tipo(pt[i]) != PAG_AUSENTE) n++;
+    return n;
+}
+
+/* põe o processo de índice @idx para executar (o 1º é o init, o 2º é escolhido pela preempção) */
+static void executa_o_processo(int idx) {
+    poe_F();
+    so_escalona(F);
+    if (idx == 1) avanca(T_QUANTUM);
+    CHECK(processo_execucao == idx);
+}
+
+static void t_falta_de_codigo_legitima(void) {
+    printf("[T3 parte II: falta de código legítima carrega a página e retoma]\n");
+    reset();
+    disco_tamanho[PROG_INIT] = 5 * TAM_QUADRO_MEM;            /* 5 páginas de código */
+    kernel_cria_proc(PROG_ESCRITA_CODIGO);                    /* pid 1 (o init do sistema): 2 páginas */
+    kernel_cria_proc(PROG_INIT);                              /* pid 2, entrada 1: é quem vai faltar */
+    executa_o_processo(1);
+    CHECK(paginas_de_codigo_presentes(1) == 1);
+
+    int antes = quadros_alocados, lidas = disco_leituras;
+    F[REG_IP] = 3 * TAM_QUADRO_MEM + 7;                       /* tenta executar na página 3 */
+    int sp_antes = F[REG_SP], pt_antes = F[REG_PT];
+    trata_excecao(AUSENCIA_QUADRO, F);
+
+    CHECK(processo_execucao == 1 && tabela_processos[1].estado == EXECUCAO);   /* continua o mesmo */
+    CHECK(paginas_de_codigo_presentes(1) == 2);
+    int *pt = pt_do_processo(1);
+    CHECK(pt_tipo(pt[3]) == PAG_LEITURA && pt_tipo(pt[1]) == PAG_AUSENTE && pt_tipo(pt[2]) == PAG_AUSENTE);
+    CHECK(mem_ptr(pt_quadro(pt[3]))[1] == PROG_INIT * 100 + 3 + 1);           /* veio do setor 3 do programa */
+    CHECK(quadros_alocados == antes + 1 && disco_leituras == lidas + 1);
+    CHECK(F[REG_IP] == 3 * TAM_QUADRO_MEM + 7);               /* mesmo ip: a instrução é refeita */
+    CHECK(F[REG_SP] == sp_antes && F[REG_PT] == pt_antes);
+    CHECK(tabela_processos[1].faltas_pagina == 1 && num_faltas_pagina == 1);
+    CHECK(contagem_interrupcoes[AUSENCIA_QUADRO] == 1);
+    CHECK(strstr(saida, "EXCECAO") == NULL && halt_chamado == 0);             /* sem diagnóstico */
+    CHECK(fila_ok());
+    /* o outro processo não foi tocado */
+    CHECK(paginas_de_codigo_presentes(0) == 1 && tabela_processos[0].faltas_pagina == 0);
+
+    /* qualquer ordem de páginas serve; cada uma vem do seu setor */
+    int ordem[3] = { 1, 4, 2 };
+    for (int k = 0; k < 3; k++) {
+        F[REG_IP] = ordem[k] * TAM_QUADRO_MEM + 100;
+        trata_excecao(AUSENCIA_QUADRO, F);
+        CHECK(mem_ptr(pt_quadro(pt[ordem[k]]))[1] == PROG_INIT * 100 + ordem[k] + 1);
+    }
+    CHECK(paginas_de_codigo_presentes(1) == 5 && tabela_processos[1].faltas_pagina == 4);
+    CHECK(quadros_alocados == antes + 4);
+    /* o quadro de cada página é diferente */
+    for (int i = 0; i < 5; i++) for (int j = i + 1; j < 5; j++) CHECK(pt_quadro(pt[i]) != pt_quadro(pt[j]));
+
+    /* ao morrer (mata_proc(0)), devolve tudo, e o histórico guarda as faltas */
+    kernel_mata_proc(0, F);
+    CHECK(tabela_processos[1].estado == LIVRE);
+    CHECK(historico_metricas[1].faltas_pagina == 4);
+    CHECK(quadros_alocados == quadros_do_programa(2));        /* só o outro processo ficou */
+}
+
+static void t_falta_de_codigo_isolada(void) {
+    printf("[T3 parte II: dois processos do mesmo programa faltam cada um por si]\n");
+    reset();
+    disco_tamanho[PROG_INIT] = 3 * TAM_QUADRO_MEM;
+    kernel_cria_proc(PROG_INIT);
+    kernel_cria_proc(PROG_INIT);
+    executa_o_processo(0);
+    F[REG_IP] = 1 * TAM_QUADRO_MEM;
+    trata_excecao(AUSENCIA_QUADRO, F);                        /* o 1º processo carrega a página 1 */
+    CHECK(paginas_de_codigo_presentes(0) == 2 && paginas_de_codigo_presentes(1) == 1);
+    CHECK(tabela_processos[0].faltas_pagina == 1 && tabela_processos[1].faltas_pagina == 0);
+    CHECK(pt_tipo(pt_do_processo(1)[1]) == PAG_AUSENTE);      /* o 2º continua sem a página 1 */
+    avanca(T_QUANTUM);
+    CHECK(processo_execucao == 1);
+    F[REG_IP] = 1 * TAM_QUADRO_MEM;
+    trata_excecao(AUSENCIA_QUADRO, F);
+    CHECK(paginas_de_codigo_presentes(1) == 2);
+    CHECK(pt_quadro(pt_do_processo(0)[1]) != pt_quadro(pt_do_processo(1)[1]));   /* cópias separadas */
+    CHECK(num_faltas_pagina == 2);
+}
+
+static void t_falta_de_codigo_ilegal(void) {
+    printf("[T3 parte II: acessos ilegais continuam matando o processo]\n");
+    /* ip numa página além do programa, ip numa página já mapeada (falta de DADO), ip "negativo" */
+    int ips[5] = { 2 * TAM_QUADRO_MEM + 5,      /* o programa (700 bytes) só tem as páginas 0 e 1 */
+                   100,                         /* página 0: a instrução foi buscada, o que faltou foi dado */
+                   -TAM_QUADRO_MEM,             /* página 127 vista como inteiro de 16 bits negativo */
+                   32767,                       /* página 63 */
+                   127 * TAM_QUADRO_MEM };
+    for (int k = 0; k < 5; k++) {
+        reset();
+        kernel_cria_proc(PROG_INIT);
+        kernel_cria_proc(PROG_ESCRITA_CODIGO);                /* 700 bytes = 2 páginas; é o culpado */
+        executa_o_processo(1);
+        int lidas = disco_leituras;
+        int outros = quadros_do_programa(2);                  /* o init */
+        F[REG_IP] = ips[k];
+        trata_excecao(AUSENCIA_QUADRO, F);
+        CHECK(tabela_processos[1].estado == LIVRE);
+        CHECK(disco_leituras == lidas);                       /* nada foi lido do disco */
+        CHECK(quadros_alocados == outros);                    /* e nada ficou alocado */
+        CHECK(strstr(saida, "EXCECAO 5 no processo 2") != NULL);
+        CHECK(num_faltas_pagina == 0 && halt_chamado == 0);
+        CHECK(contagem_interrupcoes[AUSENCIA_QUADRO] == 1);
+        CHECK(historico_metricas[1].faltas_pagina == 0);
+    }
+
+    /* a falta seria legítima, mas não há quadro livre: o processo morre, sem vazar nada */
+    reset();
+    kernel_cria_proc(PROG_INIT);
+    kernel_cria_proc(PROG_ESCRITA_CODIGO);
+    executa_o_processo(1);
+    limite_quadros = quadros_alocados;                        /* nenhum quadro a mais */
+    int lidas = disco_leituras;
+    F[REG_IP] = 1 * TAM_QUADRO_MEM;
+    trata_excecao(AUSENCIA_QUADRO, F);
+    CHECK(tabela_processos[1].estado == LIVRE && disco_leituras == lidas);
+    CHECK(quadros_alocados == quadros_do_programa(2));
+    CHECK(strstr(saida, "EXCECAO 5 no processo 2") != NULL);
+
+    /* erro de leitura do disco no meio da falta: o quadro recém-alocado volta */
+    reset();
+    kernel_cria_proc(PROG_INIT);
+    kernel_cria_proc(PROG_ESCRITA_CODIGO);
+    executa_o_processo(1);
+    disco_falha_na_leitura = disco_leituras + 1;
+    F[REG_IP] = 1 * TAM_QUADRO_MEM;
+    trata_excecao(AUSENCIA_QUADRO, F);
+    CHECK(tabela_processos[1].estado == LIVRE);
+    CHECK(quadros_alocados == quadros_do_programa(2));
+    CHECK(num_faltas_pagina == 0);
+}
+
+static void t_falta_no_init(void) {
+    printf("[T3 parte II: falta ilegal no init encerra o sistema, com o relatório]\n");
+    reset();
+    kernel_cria_proc(PROG_INIT);
+    executa_o_processo(0);
+    F[REG_IP] = 9 * TAM_QUADRO_MEM;
+    trata_excecao(AUSENCIA_QUADRO, F);
+    CHECK(halt_chamado == 1 && quadros_alocados == 0);
+    CHECK(strstr(saida, "Memoria -> Quadros livres:108 de 108") != NULL);   /* nada vazou */
+    CHECK(strstr(saida, "Excecoes -> Seg:0 Priv:0 Div0:0 Ileg:0 Pag:1") != NULL);
+}
+
 static void suite_legada(void) {
     t_tabela_e_pid();
     t_libera_entrada();
@@ -1899,6 +2059,12 @@ int main(void) {
     t_excecao_mata_o_processo();
     t_reinicio_com_memoria_suja();
     t_fim_da_imagem_protege_o_kernel();
+
+    printf("\n===== T3 parte II: código por demanda =====\n");
+    t_falta_de_codigo_legitima();
+    t_falta_de_codigo_isolada();
+    t_falta_de_codigo_ilegal();
+    t_falta_no_init();
 
     printf("\n%d verificacoes, %d falha(s)\n", total, falhas);
     return falhas ? 1 : 0;

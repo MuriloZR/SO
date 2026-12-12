@@ -60,6 +60,17 @@ int mem_libera(int q) {
     return 0;
 }
 
+// quantos quadros de usuário existem no total e quantos estão livres (sem considerar o limite artificial)
+int mem_total_usuario(void) { return MAX_QUADROS - primeiro_quadro_usuario; }
+
+int mem_livres(void) {
+    int livres = 0;
+    for (int i = primeiro_quadro_usuario; i < MAX_QUADROS; i++) {
+        if (quadro_ocupado[i] == 0) { livres++; }
+    }
+    return livres;
+}
+
 // quantos quadros ainda podem ser alocados agora (respeitando o limite)
 int mem_disponiveis(void) {
     int livres = 0;

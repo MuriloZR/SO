@@ -8,8 +8,9 @@
 #define PROG_CONTADOR        1
 #define PROG_SEGFAULT        2
 #define PROG_ESCRITA_CODIGO  3
+#define PROG_GRANDE          4
 
-#define NUM_PROGRAMAS        4
+#define NUM_PROGRAMAS        5
 
 // Todo processo enxerga, a partir deste endereço virtual (página de dados 50), a PRIMEIRA página do
 // próprio código como dado SOMENTE LEITURA. Ler dá o cabeçalho (tamanho do módulo); escrever causa a

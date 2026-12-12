@@ -4,6 +4,7 @@
 //   ...    <- dois "contador": cada um imprime 1 2 3 (se os dados fossem compartilhados, um deles passaria de 3)
 //   EXCECAO 5 no processo N ip=...   <- o "segfault" é morto pela falta de página
 //   EXCECAO 1 no processo N ip=...   <- o "escrita_codigo" é morto pela violação de proteção
+//   EBFADC K  <- o "grande" executa páginas de código que só foram carregadas na hora (ver 'Faltas' no relatório)
 //   F      <- o init chegou ao fim: o sistema encerra e imprime as métricas
 #include "../mstdlib.h"
 
@@ -12,6 +13,7 @@ void init(void) {
     int b;
     int s;
     int e;
+    int g;
 
     escreve('I');
 
@@ -30,6 +32,10 @@ void init(void) {
     // proteção: escrita numa página somente leitura
     e = cria_proc(PROG_ESCRITA_CODIGO);
     espera_proc(e);
+
+    // código carregado por demanda: o programa é grande e só as páginas usadas vêm do disco
+    g = cria_proc(PROG_GRANDE);
+    espera_proc(g);
 
     escreve('F');
     escreve('\n');

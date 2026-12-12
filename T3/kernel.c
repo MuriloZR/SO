@@ -56,6 +56,9 @@
 // DEFINES DE INTERRUPÇÕES, PRA USAR COMO ÍNDICE NO VETOR DE CONTAGEM
 #define BOOT 0
 #define VIOLACAO_SEGMENTO 1
+#define PRIVILEGIADA 2
+#define DIVISAO_ZERO 3
+#define ILEGAL 4
 #define AUSENCIA_QUADRO 5
 #define SYSCALL 7
 #define CONSOLE 8
@@ -83,9 +86,11 @@ struct Processo {
     int esperando_resposta;
     int tempo_resposta_total;
     int num_respostas;
-// parte 4
+// parte 4 (paginação)
     int pt; // número do quadro físico onde está a tabela de páginas; -1 se não tem
     int programa; // qual programa do disco este processo executa
+    int paginas_codigo; // tamanho do programa em páginas (vem do cabeçalho); só as usadas estão carregadas
+    int faltas_pagina; // faltas de página de código atendidas para este processo
 };
 
 struct MetricasProcessos {
@@ -95,6 +100,7 @@ struct MetricasProcessos {
     int num_vezes_estado[4]; // usar os defines pra acessar as posições
     int tempo_total_estado[4]; // usar os defines pra acessar as posições
     int tempo_medio_resposta;
+    int faltas_pagina;
 };
 
 int processo_execucao = -1; // -1 significa nenhum em execução
@@ -112,6 +118,7 @@ int tempo_total_exec = 0;
 int tempo_total_ocioso = 0;
 int contagem_interrupcoes[NUM_INTERRUPCOES];
 int num_preempcoes = 0;
+int num_faltas_pagina = 0; // faltas de página de código atendidas (todas as que não mataram o processo)
 struct MetricasProcessos historico_metricas[MAX_HISTORICO];
 
 // "Processo" idle
@@ -270,13 +277,14 @@ int monta_quadro_inicial(int idx_tabela, int pid, int sp, int ip) {
     target->esperando_resposta = FALSE;
     target->tempo_resposta_total = 0;
     target->num_respostas = 0;
+    target->faltas_pagina = 0;
     muda_estado(idx_tabela, PRONTO);
     return 0;
 }
 
 // acesso à memória física por número de quadro (o kernel roda com P=0: endereço virtual = físico)
-#ifndef TESTE   // nos testes (no computador) esta função é um dublê sobre uma memória simulada
-int* mem_ptr(int q) {
+#ifndef TESTE_NO_COMPUTADOR   // nos testes (no computador) esta função é um dublê sobre uma memória simulada
+int *mem_ptr(int q) {
     return (int *)(q * TAM_QUADRO_MEM);
 }
 #endif
@@ -305,27 +313,28 @@ void libera_espaco(int idx_tabela) {
 }
 
 // monta o espaço de endereçamento do programa na tabela de páginas do quadro @q_pt:
+//   código: SÓ a página 0 é carregada agora (ela traz o cabeçalho com o tamanho do programa). As outras
+//           ficam ausentes (tipo 0) e vêm do disco quando o processo tentar executá-las: ver
+//           trata_falta_codigo. O tamanho fica em paginas_codigo, na tabela de processos.
+//   dados:  uma página por página de código (é onde ficam as variáveis globais, que o
+//           programa lê pelo mesmo número de página virtual) mais uma de pilha, no fim; todas já
+//           alocadas, como no T3 parte I (falta de dados não é tratável: a CPU não guarda o endereço)
+//           e a página 0 do código, repetida como dado somente leitura em PAGINA_SO_LEITURA
 // devolve o sp inicial (topo da pilha) ou -1 se faltou memória ou o programa é inválido.
 // Em caso de erro, o que já foi alocado fica mapeado na tabela e quem chamou libera.
-int monta_espaco(int programa, int q_pt) {
+int monta_espaco(int programa, int q_pt, int idx_tabela) {
     int *pt = mem_ptr(q_pt);
     pt_limpa(pt);
-    // a página 0 traz o cabeçalho: a primeira palavra é o tamanho do módulo, em bytes
     int q = mem_aloca();
     if (q < 0) { return -1; }
     pt_mapeia_codigo(pt, 0, q);
     if (carrega_pagina(programa, 0, q) != 0) { return -1; }
     int *cabecalho = mem_ptr(q);
-    int tamanho = cabecalho[0];
+    int tamanho = cabecalho[0]; // primeira palavra do módulo: tamanho em bytes
     if (tamanho <= IP_INICIAL) { return -1; }
     int paginas = (tamanho + TAM_QUADRO_MEM - 1) / TAM_QUADRO_MEM;
     if (paginas > PAGINAS_POR_TRILHA) { return -1; }
-    for (int i = 1; i < paginas; i++) {
-        q = mem_aloca();
-        if (q < 0) { return -1; }
-        pt_mapeia_codigo(pt, i, q);
-        if (carrega_pagina(programa, i, q) != 0) { return -1; }
-    }
+    tabela_processos[idx_tabela].paginas_codigo = paginas;
     for (int i = 0; i <= paginas; i++) {
         q = mem_aloca();
         if (q < 0) { return -1; }
@@ -347,7 +356,7 @@ int kernel_cria_proc(int programa) {
     if (next_pid < 1) { return -1; }
     int q_pt = mem_aloca(); // a própria tabela de páginas ocupa um quadro (256 entradas de 2 bytes)
     if (q_pt < 0) { return -1; }
-    int sp_inicial = monta_espaco(programa, q_pt);
+    int sp_inicial = monta_espaco(programa, q_pt, idx_tabela);
     if (sp_inicial < 0) {
         libera_frames_pt(q_pt);
         return -1;
@@ -374,6 +383,7 @@ int libera_entrada(int idx_morto) {
         m->pid = p->pid;
         m->tempo_retorno = tempo_total_exec - p->data_criacao;
         m->num_preempcoes = p->num_preempcoes;
+        m->faltas_pagina = p->faltas_pagina;
         for (int i = 0; i < 4; i++) {
             m->num_vezes_estado[i] = p->num_vezes_estado[i];
             m->tempo_total_estado[i] = p->tempo_total_estado[i];
@@ -396,6 +406,7 @@ void limpa_metricas() {
         contagem_interrupcoes[i] = 0;
     }
     num_preempcoes = 0;
+    num_faltas_pagina = 0;
     // zera o histórico de processos
     for (int i = 0; i < MAX_HISTORICO; i++) {
         historico_metricas[i].pid = 0;
@@ -406,6 +417,7 @@ void limpa_metricas() {
             historico_metricas[i].tempo_total_estado[j] = 0;
         }
         historico_metricas[i].tempo_medio_resposta = 0;
+        historico_metricas[i].faltas_pagina = 0;
     }
 }
 
@@ -428,6 +440,7 @@ int proc_mata(int pid) {
     return pid_morto;
 }
 
+// TODO: cuidar a parte de encerrar o sistema quando ocorrer exceção
 int kernel_mata_proc(int pid, int *quadro) {
     contagem_interrupcoes[SYSCALL]++;
     // mata_proc(0): o processo se mata (ele não sabe o próprio pid: os dados dele são só dele)
@@ -521,6 +534,34 @@ void so_tick(int *quadro) {
     so_escalona(quadro);
 }
 
+// Falta de página (interrupção 5) de um processo: devolve 1 se foi uma falta de CÓDIGO legítima, já
+// resolvida (a página foi lida do disco e mapeada: a execução retoma na mesma instrução), ou 0 se o
+// processo fez um acesso ilegal (ou não há como atendê-lo) e precisa morrer.
+// O Mancha não guarda o endereço que faltou. O ip salvo permite distinguir:
+//   - página de código do ip JÁ mapeada: a busca da instrução funcionou, então o que faltou foi um
+//     DADO. Todos os dados estão mapeados desde a criação, então é um acesso ilegal.
+//   - página de código do ip ausente: foi a busca da instrução e o endereço da falta é o próprio ip.
+//     Legítima se a página existe no programa; ilegal se está além do tamanho dele.
+// Limitação: uma instrução de dado que é a última da sua página, com a página seguinte ainda não
+// carregada, deixa no quadro um ip na página seguinte e é confundida com falta de código.
+int trata_falta_codigo(int *quadro) {
+    int idx = processo_execucao;
+    int pagina = (quadro[REG_IP] >> 9) & 127; // 7 bits altos do endereço (o ip pode estar "negativo")
+    int *pt = mem_ptr(tabela_processos[idx].pt);
+    if (pt_tipo(pt[pagina]) != PAG_AUSENTE) { return 0; }
+    if (pagina >= tabela_processos[idx].paginas_codigo) { return 0; }
+    int q = mem_aloca();
+    if (q < 0) { return 0; }
+    if (carrega_pagina(tabela_processos[idx].programa, pagina, q) != 0) {
+        mem_libera(q);
+        return 0;
+    }
+    pt_mapeia_codigo(pt, pagina, q);
+    tabela_processos[idx].faltas_pagina++;
+    num_faltas_pagina++;
+    return 1;
+}
+
 // interrupções de erro da CPU (1 a 5: violação de segmento, instrução privilegiada, divisão por zero,
 // instrução ilegal, falta de página). Vêm de um processo de usuário: o kernel roda sem paginação e
 // sem interrupções. O processo é terminado e o sistema continua; se for o init, o sistema encerra.
@@ -534,6 +575,8 @@ void trata_excecao(int numero, int *quadro) {
         cpu_halt();
         return;
     }
+    // falta de código legítima: carrega a página e retoma o processo, sem diagnóstico
+    if (numero == AUSENCIA_QUADRO && trata_falta_codigo(quadro)) { return; }
     int pid = tabela_processos[processo_execucao].pid;
     kernel_puts("\nEXCECAO ");
     escreve_inteiro(numero);
@@ -596,9 +639,27 @@ void print_metricas(void) {
     escreve_inteiro(contagem_interrupcoes[DISCO]);
     kernel_puts(" Rel:");
     escreve_inteiro(contagem_interrupcoes[RELOGIO]);
-    // a BIOS para o sistema em qualquer exceção
+    escreve_caractere('\n');
+
+    kernel_puts("Excecoes -> Seg:");
+    escreve_inteiro(contagem_interrupcoes[VIOLACAO_SEGMENTO]);
+    kernel_puts(" Priv:");
+    escreve_inteiro(contagem_interrupcoes[PRIVILEGIADA]);
+    kernel_puts(" Div0:");
+    escreve_inteiro(contagem_interrupcoes[DIVISAO_ZERO]);
+    kernel_puts(" Ileg:");
+    escreve_inteiro(contagem_interrupcoes[ILEGAL]);
     kernel_puts(" Pag:");
     escreve_inteiro(contagem_interrupcoes[AUSENCIA_QUADRO]);
+    escreve_caractere('\n');
+
+    // se nada vazou, os quadros livres aqui são todos os de usuário (os processos já foram liberados)
+    kernel_puts("Memoria -> Quadros livres:");
+    escreve_inteiro(mem_livres());
+    kernel_puts(" de ");
+    escreve_inteiro(mem_total_usuario());
+    kernel_puts(" | Faltas de pagina atendidas:");
+    escreve_inteiro(num_faltas_pagina);
     escreve_caractere('\n');
 
     if (paginas_metricas) {
@@ -643,6 +704,8 @@ void print_metricas(void) {
         escreve_inteiro(m->tempo_total_estado[EXECUCAO]);
         escreve_caractere('/');
         escreve_inteiro(m->tempo_total_estado[BLOQUEADO]);
+        kernel_puts(" | Faltas:");
+        escreve_inteiro(m->faltas_pagina);
         escreve_caractere('\n');
 
         impressos++;
@@ -669,6 +732,9 @@ void encerra_processos(void) {
             libera_entrada(i);
         }
     }
+    kernel_puts("Digite E+<Enter> pra ver as métricas do S.O.");
+    espera_tecla();
+    escreve_caractere('\n');
     print_metricas();
     cpu_halt();
 }

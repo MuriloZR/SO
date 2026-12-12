@@ -84,6 +84,20 @@ static void t_limite(void) {
     CHECK(limite_quadros == MAX_QUADROS);                       /* o reinício restaura o padrão */
 }
 
+static void t_contagens(void) {
+    printf("[mem_livres e mem_total_usuario]\n");
+    reset(10);
+    CHECK(mem_total_usuario() == MAX_QUADROS - 10);
+    CHECK(mem_livres() == MAX_QUADROS - 10);
+    int a = mem_aloca(), b = mem_aloca();
+    CHECK(mem_livres() == MAX_QUADROS - 12 && mem_total_usuario() == MAX_QUADROS - 10);
+    limite_quadros = 1;                                   /* o limite artificial não muda o que está livre */
+    CHECK(mem_livres() == MAX_QUADROS - 12 && mem_disponiveis() == 0);
+    limite_quadros = MAX_QUADROS;
+    mem_libera(a); mem_libera(b);
+    CHECK(mem_livres() == mem_total_usuario());           /* o que o relatório usa para provar que nada vazou */
+}
+
 static void t_reinicio(void) {
     printf("[reinício: nada do boot anterior sobra]\n");
     reset(10);
@@ -134,7 +148,7 @@ static void t_tabela(void) {
 }
 
 int main(void) {
-    t_inicializa(); t_aloca_libera(); t_esgota(); t_limite(); t_reinicio(); t_entradas(); t_tabela();
+    t_inicializa(); t_contagens(); t_aloca_libera(); t_esgota(); t_limite(); t_reinicio(); t_entradas(); t_tabela();
     printf("\n%d verificacoes, %d falha(s)\n", total, falhas);
     return falhas ? 1 : 0;
 }
