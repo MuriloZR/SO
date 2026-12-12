@@ -1,6 +1,7 @@
 *.out
 .cache/
 bin/
+build/
 *.mob
 *.o
 compile_commands.json

@@ -1,0 +1,1905 @@
+/*
+ * teste.c -- testes da LÓGICA PURA do SO (roda no seu computador, não no simulador)
+ *
+ *   gcc -std=gnu11 -Wall -Wno-pointer-to-int-cast \
+ *       -ffunction-sections -Wl,--gc-sections -o teste teste.c
+ *   ./teste
+ *
+ * Por que -ffunction-sections / --gc-sections: o init() do kernel chama funções
+ * que só existem no assembly (cria_proc, mata_proc, escreve). Este teste nunca
+ * chama o init(), então o linker pode descartá-lo e ignorar essas referências.
+ * (No macOS, troque o último flag por -Wl,-dead_strip.)
+ *
+ * Requisitos:
+ *   - kernel.c no mesmo diretório (ajuste o #include abaixo se o nome for outro);
+ *   - o kernel.c NÃO pode conter main() nem depender de símbolos do assembly,
+ *     exceto cpu_halt(), escreve_caractere(), console_disponivel() e le_console(),
+ *     que este arquivo substitui por "dublês" (stubs).
+ *
+ * Limites deste teste (importante):
+ *   - o int do computador tem 32 bits e o do mcc tem 16: não teste estouro aqui;
+ *   - isto só prova a lógica da tabela e do escalonador. Pontes em assembly,
+ *     pilha, quadro empilhado pela CPU e interrupções só se testam no simulador.
+ */
+
+#include <stdio.h>
+#include <string.h>
+
+#define TESTE   /* kernel.c não define mem_ptr: ela é um dublê, abaixo */
+#include "kernel.c"   /* <-- ajuste o nome do seu arquivo, se preciso */
+
+/* Se o seu kernel.c ainda não define PID_INIT, os cenários do init vão falhar
+ * de propósito: é o aviso de que a regra ainda não foi implementada. */
+#ifndef PID_INIT
+#define PID_INIT 1
+#endif
+
+/* ---------- infraestrutura ---------- */
+
+static int total = 0;
+static int falhas = 0;
+
+/* Em vez de abortar na primeira falha (assert), conta e mostra todas. */
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        total++;                                                             \
+        if (!(cond)) {                                                       \
+            falhas++;                                                        \
+            printf("  FALHOU (linha %d): %s\n", __LINE__, #cond);            \
+        }                                                                    \
+    } while (0)
+
+/* dublê da rotina de parada: no simulador é "halt" em assembly */
+static int halt_chamado = 0;
+void cpu_halt(void) { halt_chamado++; }
+
+/* dublê da escrita na console: no simulador é "outb" em assembly.
+ * Guarda tudo o que o kernel "imprimiria", para podermos conferir. */
+static char saida[4096];
+static int saida_n = 0;
+int escreve_caractere(int c) {
+    if (saida_n < (int)sizeof saida - 1) {
+        saida[saida_n++] = (char)c;
+        saida[saida_n] = '\0';
+    }
+    return 0x5A5A;   /* o retorno real é lixo (o que sobrou em r0): o kernel não pode usá-lo */
+}
+
+/* dublê de escreve_inteiro (no simulador é bios_imprime_dec): escreve o decimal na mesma saida */
+int escreve_inteiro(int c) {
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d", c);
+    for (char *p = buf; *p; p++) escreve_caractere(*p);
+    return 0;
+}
+
+/* dublê de espera_tecla (no simulador espera uma tecla na porta 2): não bloqueia.
+ * Conta as pausas e guarda em que posição da saída cada uma aconteceu. */
+static int pausas = 0;
+static int pausa_pos[16];
+void espera_tecla(void) {
+    if (pausas < 16) pausa_pos[pausas] = saida_n;
+    pausas++;
+}
+
+/* dublês das rotinas de leitura da BIOS (no simulador são assembly):
+ * um buffer de entrada simulado, mais contadores de chamadas.
+ * console_n_falso permite simular a contagem "envenenada" (negativa). */
+static char cons_buf[32];
+static int cons_n = 0;          /* quantos caracteres há no buffer */
+static int cons_ini = 0;        /* posição do próximo a ler        */
+static int cons_chamadas_le = 0;
+static int cons_n_forcado = 0;  /* se != 0, console_disponivel() devolve cons_n_valor */
+static int cons_n_valor = 0;
+
+int console_disponivel(void) { return cons_n_forcado ? cons_n_valor : cons_n; }
+int le_console(void) {
+    cons_chamadas_le++;
+    int c = cons_buf[cons_ini] & 255;
+    cons_ini = (cons_ini + 1) % 32;
+    cons_n--;
+    return c;
+}
+/* dublê da porta de estado da console: bit 0 = pronta para enviar,
+ * bit 1 = chegou caractere (como na tabela 17 do PDF e no dispositivos.c) */
+static int cons_estado_val = 1;
+int console_estado(void) { return cons_estado_val; }
+
+static void cons_poe(const char *txt) {
+    for (; *txt; txt++) { cons_buf[(cons_ini + cons_n) % 32] = *txt; cons_n++; }
+}
+
+
+/* ---------- T3: memória física e disco simulados ---------- */
+
+#define PRIMEIRO_LIVRE_TESTE 20          /* o "kernel" ocupa os quadros 0 a 19 */
+static int mem_sim[MAX_QUADROS][TAM_QUADRO_MEM / 2];
+int *mem_ptr(int q) { return mem_sim[q]; }
+int fim_imagem(void) { return PRIMEIRO_LIVRE_TESTE * TAM_QUADRO_MEM; }
+
+/* o programa k tem disco_tamanho[k] bytes e fica na trilha k; o setor 0 começa com esse tamanho
+ * (é o cabeçalho que o crt0.asm grava) e a palavra 1 de cada setor diz de onde ele veio */
+static int disco_tamanho[NUM_PROGRAMAS];
+static int disco_leituras = 0;
+static int disco_falha_na_leitura = 0;    /* n > 0: a n-ésima leitura devolve erro */
+int disco_le_setor(int face, int trilha, int setor, int endereco) {
+    disco_leituras++;
+    if (disco_falha_na_leitura && disco_leituras == disco_falha_na_leitura) return 2;
+    if (face != 0 || trilha < 0 || trilha >= NUM_PROGRAMAS || setor < 0 || setor >= 18) return 2;
+    if (endereco < 0 || endereco % TAM_QUADRO_MEM != 0) return 2;
+    int q = endereco / TAM_QUADRO_MEM;
+    if (q >= MAX_QUADROS) return 2;
+    for (int i = 0; i < TAM_QUADRO_MEM / 2; i++) mem_sim[q][i] = 0;
+    mem_sim[q][1] = trilha * 100 + setor + 1;
+    if (setor == 0) mem_sim[q][0] = disco_tamanho[trilha];
+    return 0;
+}
+
+/* quantos quadros de usuário estão ocupados */
+#define QUADROS_USADOS() (quadros_alocados)
+
+/* F = o quadro "empilhado pela CPU" (no simulador, fica em pilha_sistema-32) */
+static int F[TAM_QUADRO];
+
+static void reset(void) {
+    memset(tabela_processos, 0, sizeof tabela_processos);
+    memset(F, 0, sizeof F);
+    memset(mem_sim, 0x5A, sizeof mem_sim);          /* lixo: o gerenciador tem que entregar quadros zerados */
+    mem_inicializa(PRIMEIRO_LIVRE_TESTE);
+    for (int i = 0; i < NUM_PROGRAMAS; i++) disco_tamanho[i] = 100;
+    disco_tamanho[PROG_INIT] = 600;                 /* 2 páginas de código */
+    disco_tamanho[PROG_CONTADOR] = 100;             /* 1 página */
+    disco_tamanho[PROG_SEGFAULT] = 300;
+    disco_tamanho[PROG_ESCRITA_CODIGO] = 700;       /* 2 páginas */
+    disco_leituras = 0; disco_falha_na_leitura = 0;
+    processo_execucao = -1;
+    next_pid = 1;
+    halt_chamado = 0;
+    saida_n = 0;
+    saida[0] = '\0';
+    pausas = 0;
+    paginas_metricas = TRUE;
+    cons_n = 0; cons_ini = 0; cons_chamadas_le = 0; cons_n_forcado = 0; cons_estado_val = 1;
+    for (int i = 0; i < NUM_PROCESSOS; i++) fila_processos[i] = -1;
+    limpa_metricas();
+    quantum_restante = 0;
+}
+
+/* Preenche a entrada idx. O quadro recebe valores reconhecíveis
+ * (100*(idx+1) + i), para dar para ver QUAL quadro foi copiado. */
+static void poe(int idx, int pid, int estado) {
+    muda_estado(idx, LIVRE);                      /* se já estava PRONTO, sai da fila (evita duplicata) */
+    tabela_processos[idx].pid = pid;
+    for (int i = 0; i < TAM_QUADRO; i++) {
+        tabela_processos[idx].quadro[i] = 100 * (idx + 1) + i;
+    }
+    muda_estado(idx, estado);                     /* PRONTO entra no fim da fila, na ordem das chamadas */
+}
+
+/* F recebe o "contexto do processo interrompido" (valores 900+i) */
+static void poe_F(void) {
+    for (int i = 0; i < TAM_QUADRO; i++) F[i] = 900 + i;
+}
+
+static int quadros_iguais(const int *a, const int *b) {
+    return memcmp(a, b, TAM_QUADRO * sizeof(int)) == 0;
+}
+
+static int todas_livres(void) {
+    for (int i = 0; i < NUM_PROCESSOS; i++) {
+        if (tabela_processos[i].pid != 0 || tabela_processos[i].estado != LIVRE) return 0;
+    }
+    return 1;
+}
+
+/* ---------- testes ---------- */
+
+static void t_tabela_e_pid(void) {
+    printf("[tabela e pid]\n");
+    reset();
+    CHECK(idx_livre_tabela() == 0);
+    poe(0, 1, PRONTO);
+    CHECK(idx_livre_tabela() == 1);
+    for (int i = 0; i < NUM_PROCESSOS; i++) poe(i, i + 1, PRONTO);
+    CHECK(idx_livre_tabela() == -1);
+
+    reset();
+    CHECK(pid_gen() == 1);
+    CHECK(pid_gen() == 2);
+    CHECK(pid_gen() == 3);
+}
+
+static void t_libera_entrada(void) {
+    printf("[libera_entrada]\n");
+    reset();
+    poe(3, 7, PRONTO);
+    CHECK(libera_entrada(3) == 7);
+    CHECK(tabela_processos[3].pid == 0);
+    CHECK(tabela_processos[3].estado == LIVRE);
+}
+
+static void t_monta_quadro_inicial(void) {
+    printf("[monta_quadro_inicial]\n");
+    reset();
+    poe(3, 7, BLOQUEADO);   /* deixa "lixo" de um processo anterior no quadro */
+    tabela_processos[3].motivo_bloqueio = ESPERA;   /* e uma espera velha */
+    tabela_processos[3].pid_esperado = 5;
+    CHECK(monta_quadro_inicial(3, 9, 0x1234, 0x5678) == 0);
+    CHECK(tabela_processos[3].motivo_bloqueio == NENHUM);
+    CHECK(tabela_processos[3].pid_esperado == 0);
+    CHECK(tabela_processos[3].pid == 9);
+    CHECK(tabela_processos[3].estado == PRONTO);
+    CHECK(tabela_processos[3].quadro[REG_SP] == 0x1234);
+    CHECK(tabela_processos[3].quadro[REG_IP] == 0x5678);
+    CHECK(tabela_processos[3].quadro[REG_SR] == SR_PAGINACAO);   /* usuário, P=1, interrupções ligadas */
+    int resto_zerado = 1;   /* as outras 13 palavras não podem herdar lixo */
+    for (int i = 0; i < TAM_QUADRO; i++) {
+        if (i == REG_SP || i == REG_IP || i == REG_SR) continue;
+        if (tabela_processos[3].quadro[i] != 0) resto_zerado = 0;
+    }
+    CHECK(resto_zerado);
+
+    /* argumentos inválidos */
+    CHECK(monta_quadro_inicial(-1, 1, 0, 0) == -1);
+    CHECK(monta_quadro_inicial(NUM_PROCESSOS, 1, 0, 0) == -1);
+    CHECK(monta_quadro_inicial(0, 0, 0, 0) == -1);
+}
+
+static void t_escolhe_proximo(void) {
+    printf("[escolhe_proximo]\n");
+
+    /* a. o atual em EXECUCAO continua (regra da Parte I) */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    escolhe_proximo();
+    CHECK(processo_execucao == 0);
+    CHECK(tabela_processos[0].estado == EXECUCAO);
+    CHECK(tabela_processos[1].estado == PRONTO);
+
+    /* b. sem processo atual: escolhe o primeiro PRONTO */
+    reset();
+    poe(2, 3, PRONTO);
+    escolhe_proximo();
+    CHECK(processo_execucao == 2);
+    CHECK(tabela_processos[2].estado == EXECUCAO);
+
+    /* c. sem atual e sem pronto: continua -1 */
+    reset();
+    escolhe_proximo();
+    CHECK(processo_execucao == -1);
+
+    /* d. a VOLTA da busca circular (o bug que você já corrigiu):
+     *    atual=2 (não está em EXECUCAO), único pronto é o 1 */
+    reset();
+    poe(2, 3, BLOQUEADO); poe(1, 2, PRONTO);
+    processo_execucao = 2;
+    escolhe_proximo();
+    CHECK(processo_execucao == 1);
+    CHECK(tabela_processos[1].estado == EXECUCAO);
+
+    /* e. atual não está em EXECUCAO e ninguém está pronto: -1 */
+    reset();
+    poe(2, 3, BLOQUEADO);
+    processo_execucao = 2;
+    escolhe_proximo();
+    CHECK(processo_execucao == -1);
+
+    /* f. quem manda é a ordem de CHEGADA na fila, não o índice na tabela */
+    reset();
+    poe(1, 2, BLOQUEADO); poe(0, 1, PRONTO); poe(3, 4, PRONTO);
+    processo_execucao = 1;
+    escolhe_proximo();
+    CHECK(processo_execucao == 0);                 /* 0 ficou pronto antes do 3 */
+    CHECK(tabela_processos[0].estado == EXECUCAO);
+    CHECK(tabela_processos[3].estado == PRONTO);
+
+    /* g. o contrário: o 3 chegou antes do 0, então o 3 vai primeiro */
+    reset();
+    poe(1, 2, BLOQUEADO); poe(3, 4, PRONTO); poe(0, 1, PRONTO);
+    processo_execucao = 1;
+    escolhe_proximo();
+    CHECK(processo_execucao == 3);
+    CHECK(fila_processos[0] == 0);                 /* o 0 é o próximo da fila */
+
+    /* h. o atual executando NÃO é substituído (ainda não há quantum) */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    escolhe_proximo();
+    CHECK(processo_execucao == 0);
+    CHECK(tabela_processos[1].estado == PRONTO);
+    CHECK(fila_processos[0] == 1);
+}
+
+static void t_so_escalona(void) {
+    printf("[so_escalona: salva, escolhe, restaura]\n");
+    int F0[TAM_QUADRO];
+
+    /* a. o atual continua: o contexto é salvo na tabela e F não muda */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    poe_F(); memcpy(F0, F, sizeof F);
+    so_escalona(F);
+    CHECK(processo_execucao == 0);
+    CHECK(quadros_iguais(tabela_processos[0].quadro, F0));  /* salvou */
+    CHECK(quadros_iguais(F, F0));                           /* restaurou o mesmo */
+
+    /* b. troca de verdade (simula a Parte II: o atual bloqueou) */
+    reset();
+    poe(0, 1, BLOQUEADO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    poe_F(); memcpy(F0, F, sizeof F);
+    so_escalona(F);
+    CHECK(processo_execucao == 1);
+    CHECK(tabela_processos[1].estado == EXECUCAO);
+    CHECK(quadros_iguais(tabela_processos[0].quadro, F0));            /* salvou quem saiu */
+    CHECK(quadros_iguais(F, tabela_processos[1].quadro));             /* restaurou quem entrou */
+
+    /* c. sem processo atual: não pode gravar F em nenhuma entrada */
+    reset();
+    poe(0, 1, PRONTO);
+    int antes[TAM_QUADRO];
+    memcpy(antes, tabela_processos[0].quadro, sizeof antes);
+    processo_execucao = -1;
+    poe_F();
+    so_escalona(F);
+    CHECK(processo_execucao == 0);
+    CHECK(quadros_iguais(tabela_processos[0].quadro, antes));   /* a entrada não foi sobrescrita */
+    CHECK(quadros_iguais(F, tabela_processos[0].quadro));
+
+    /* d. ninguém para rodar: -1, e F passa a ser o quadro do idle */
+    reset();
+    processo_execucao = -1;
+    poe_F();
+    so_escalona(F);
+    CHECK(processo_execucao == -1);
+    CHECK(F[REG_IP] == (int)idle_loop);
+    CHECK(F[REG_SP] == (int)&idle_pilha[TAM_QUADRO]);
+    CHECK(F[REG_SR] == 0);   /* interrupções ligadas: o relógio ainda interrompe o idle */
+}
+
+static void t_kernel_mata_proc(void) {
+    printf("[kernel_mata_proc]\n");
+
+    /* a. mata OUTRO processo: o atual segue, F não muda */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    poe_F(); int F0[TAM_QUADRO]; memcpy(F0, F, sizeof F);
+    CHECK(kernel_mata_proc(2, F) == 2);
+    CHECK(tabela_processos[1].pid == 0);
+    CHECK(tabela_processos[1].estado == LIVRE);
+    CHECK(processo_execucao == 0);
+    CHECK(quadros_iguais(F, F0));
+    CHECK(halt_chamado == 0);
+    CHECK(saida_n == 0);                  /* nada é impresso se o init não morre */
+
+    /* b. o processo se mata (não é o init): F passa a ser o do próximo,
+     *    e o valor devolvido é o r0 desse próximo (quadro[0]) */
+    reset();
+    poe(0, 1, PRONTO); poe(1, 2, EXECUCAO); poe(2, 3, PRONTO);
+    processo_execucao = 1;
+    poe_F();
+    int ret = kernel_mata_proc(2, F);
+    CHECK(tabela_processos[1].pid == 0);
+    CHECK(tabela_processos[1].estado == LIVRE);
+    CHECK(processo_execucao == 0);                      /* primeiro PRONTO da tabela */
+    CHECK(tabela_processos[0].estado == EXECUCAO);
+    CHECK(tabela_processos[2].estado == PRONTO);
+    CHECK(quadros_iguais(F, tabela_processos[0].quadro));
+    CHECK(ret == F[0]);                                 /* devolve o r0 de quem entrou */
+    CHECK(halt_chamado == 0);
+    CHECK(saida_n == 0);                  /* nada é impresso se o init não morre */
+
+    /* c. pids inválidos ou inexistentes: -1 e a tabela não muda */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    struct Processo snap[NUM_PROCESSOS];
+    memcpy(snap, tabela_processos, sizeof snap);
+    int pids_ruins[2] = { 99, -1 };      /* o pid 0 agora significa "eu mesmo": tem teste próprio, abaixo */
+    for (int k = 0; k < 2; k++) {
+        CHECK(kernel_mata_proc(pids_ruins[k], F) == -1);
+        CHECK(memcmp(snap, tabela_processos, sizeof snap) == 0);
+        CHECK(processo_execucao == 0);
+    }
+    CHECK(halt_chamado == 0);
+    CHECK(saida_n == 0);                  /* nada é impresso se o init não morre */
+
+    /* c2. pid 0 sem nenhum processo em execução: não há "eu mesmo" */
+    reset();
+    poe(0, 1, PRONTO);
+    CHECK(kernel_mata_proc(0, F) == -1);
+    CHECK(tabela_processos[0].estado == PRONTO);
+
+    /* d. o init sozinho se mata: o sistema encerra */
+    reset();
+    poe(0, PID_INIT, EXECUCAO);
+    processo_execucao = 0;
+    CHECK(kernel_mata_proc(PID_INIT, F) == PID_INIT);
+    CHECK(halt_chamado == 1);
+    CHECK(strstr(saida, "Fim do S.O.") != NULL);   /* provisório: troque quando o relatório real existir */
+    CHECK(todas_livres());
+
+    /* e. o init se mata com outro processo vivo: todos morrem */
+    reset();
+    poe(0, PID_INIT, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    kernel_mata_proc(PID_INIT, F);
+    CHECK(halt_chamado == 1);
+    CHECK(strstr(saida, "Fim do S.O.") != NULL);   /* provisório: troque quando o relatório real existir */
+    CHECK(todas_livres());
+
+    /* f. OUTRO processo mata o init: o sistema também encerra */
+    reset();
+    poe(0, PID_INIT, PRONTO); poe(1, 2, EXECUCAO);
+    processo_execucao = 1;
+    kernel_mata_proc(PID_INIT, F);
+    CHECK(halt_chamado == 1);
+    CHECK(strstr(saida, "Fim do S.O.") != NULL);   /* provisório: troque quando o relatório real existir */
+    CHECK(todas_livres());
+}
+
+static void t_kernel_le(void) {
+    printf("[kernel_le: bloqueante]\n");
+    int F0[TAM_QUADRO];
+
+    /* 1. há caractere: devolve direto, sem bloquear nem trocar de processo */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    poe_F(); memcpy(F0, F, sizeof F);
+    cons_poe("A");
+    CHECK(kernel_le(F) == 'A');
+    CHECK(cons_chamadas_le == 1);
+    CHECK(tabela_processos[0].estado == EXECUCAO);
+    CHECK(processo_execucao == 0);
+    CHECK(quadros_iguais(F, F0));
+
+    /* 2. vários caracteres, em ordem (sem passar do último) */
+    reset();
+    poe(0, 1, EXECUCAO);
+    processo_execucao = 0;
+    cons_poe("oi\n");
+    CHECK(kernel_le(F) == 'o');
+    CHECK(kernel_le(F) == 'i');
+    CHECK(kernel_le(F) == '\n');
+    CHECK(cons_chamadas_le == 3);
+
+    /* 3. sem caractere, com outro processo pronto: o leitor bloqueia, é salvo,
+     *    e F passa a ser o quadro do próximo (devolve o r0 de quem entrou).
+     *    A BIOS NUNCA é chamada para ler (senão o contador envenena). */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    poe_F(); memcpy(F0, F, sizeof F);
+    int ret = kernel_le(F);
+    CHECK(cons_chamadas_le == 0);
+    CHECK(tabela_processos[0].estado == BLOQUEADO);
+    CHECK(tabela_processos[0].motivo_bloqueio == LEITURA);
+    CHECK(quadros_iguais(tabela_processos[0].quadro, F0));
+    CHECK(processo_execucao == 1);
+    CHECK(tabela_processos[1].estado == EXECUCAO);
+    CHECK(quadros_iguais(F, tabela_processos[1].quadro));
+    CHECK(ret == F[0]);
+
+    /* 4. sem caractere e sem mais ninguém: -1 em processo_execucao, F vira o idle */
+    reset();
+    poe(0, 1, EXECUCAO);
+    processo_execucao = 0;
+    poe_F();
+    kernel_le(F);
+    CHECK(tabela_processos[0].estado == BLOQUEADO);
+    CHECK(processo_execucao == -1);
+    CHECK(F[REG_IP] == (int)idle_loop);
+    CHECK(cons_chamadas_le == 0);
+
+    /* 5. sem processo atual (não deveria acontecer numa chamada de sistema):
+     *    devolve -1 e NÃO mexe na tabela (cuidado com o índice -1) */
+    reset();
+    poe(0, 1, PRONTO);
+    struct Processo snap[NUM_PROCESSOS];
+    memcpy(snap, tabela_processos, sizeof snap);
+    CHECK(kernel_le(F) == -1);
+    CHECK(memcmp(snap, tabela_processos, sizeof snap) == 0);
+
+    /* 6. contagem negativa ("envenenada") é tratada como vazia: nunca lê */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    cons_n_forcado = 1; cons_n_valor = -1;
+    kernel_le(F);
+    CHECK(cons_chamadas_le == 0);
+    CHECK(tabela_processos[0].estado == BLOQUEADO);
+}
+
+
+/* O bug do reinício (tecla R do simulador): a memória NÃO é zerada, então o
+ * kernel enxerga o estado da execução anterior e precisa reinicializá-lo. */
+static void t_reinicio(void) {
+    printf("[inicializa_processos depois de um reinicio]\n");
+    reset();
+    /* estado "sujo", como ficaria depois de uma execução anterior */
+    poe(0, 1, BLOQUEADO); poe(3, 6, PRONTO); poe(5, 7, EXECUCAO);
+    next_pid = 8;
+    processo_execucao = 5;
+    poe_F();
+
+    CHECK(inicializa_processos(F) == 0);        /* init precisa receber o pid 1 */
+    CHECK(tabela_processos[0].pid == PID_INIT);
+    CHECK(processo_execucao == 0);
+    CHECK(tabela_processos[0].estado == EXECUCAO);
+    int resto_livre = 1;                        /* nada da execução anterior sobrou */
+    for (int i = 1; i < NUM_PROCESSOS; i++) {
+        if (tabela_processos[i].pid != 0 || tabela_processos[i].estado != LIVRE) resto_livre = 0;
+    }
+    CHECK(resto_livre);
+    CHECK(quadros_iguais(F, tabela_processos[0].quadro)); /* o quadro do init foi para F */
+
+    /* repetir deve dar o mesmo resultado */
+    CHECK(inicializa_processos(F) == 0);
+    CHECK(tabela_processos[0].pid == PID_INIT);
+}
+
+
+static void t_kernel_espera_proc(void) {
+    printf("[kernel_espera_proc]\n");
+    int F0[TAM_QUADRO];
+
+    /* bloqueio com troca: o chamador é salvo e F passa a ser o quadro do próximo */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    poe_F(); memcpy(F0, F, sizeof F);
+    int ret = kernel_espera_proc(2, F);
+    CHECK(tabela_processos[0].estado == BLOQUEADO);
+    CHECK(tabela_processos[0].motivo_bloqueio == ESPERA);
+    CHECK(tabela_processos[0].pid_esperado == 2);
+    CHECK(quadros_iguais(tabela_processos[0].quadro, F0));    /* salvou quem bloqueou */
+    CHECK(processo_execucao == 1);
+    CHECK(tabela_processos[1].estado == EXECUCAO);
+    CHECK(quadros_iguais(F, tabela_processos[1].quadro));     /* F é o de quem entrou */
+    CHECK(ret == F[0]);                                       /* devolve o r0 de quem entrou */
+
+    /* erros: -1, sem bloquear ninguém e sem mexer em F */
+    int ruins[5] = { 99, 0, -1, 1 /* o próprio chamador */, 1000 };
+    for (int k = 0; k < 5; k++) {
+        reset();
+        poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+        processo_execucao = 0;
+        poe_F(); memcpy(F0, F, sizeof F);
+        CHECK(kernel_espera_proc(ruins[k], F) == -1);
+        CHECK(tabela_processos[0].estado == EXECUCAO);
+        CHECK(processo_execucao == 0);
+        CHECK(quadros_iguais(F, F0));
+    }
+
+    /* ninguém pronto (uma espera pela outra): -1 em processo_execucao e F vira o idle */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, BLOQUEADO);
+    tabela_processos[1].motivo_bloqueio = ESPERA;
+    tabela_processos[1].pid_esperado = 1;
+    processo_execucao = 0;
+    poe_F();
+    kernel_espera_proc(2, F);
+    CHECK(processo_execucao == -1);
+    CHECK(tabela_processos[0].estado == BLOQUEADO);
+    CHECK(F[REG_IP] == (int)idle_loop);
+}
+
+static void t_morte_acorda_esperando(void) {
+    printf("[a morte acorda quem esperava]\n");
+    int F0[TAM_QUADRO];
+
+    /* o 2 se mata; o 1 esperava por ele: acorda com r0 = 0 e roda a seguir */
+    reset();
+    poe(0, 1, BLOQUEADO);
+    tabela_processos[0].motivo_bloqueio = ESPERA;
+    tabela_processos[0].pid_esperado = 2;
+    poe(1, 2, EXECUCAO);
+    processo_execucao = 1;
+    poe_F();
+    int ret = kernel_mata_proc(2, F);
+    CHECK(tabela_processos[1].estado == LIVRE);
+    CHECK(processo_execucao == 0);
+    CHECK(tabela_processos[0].estado == EXECUCAO);
+    CHECK(tabela_processos[0].motivo_bloqueio == NENHUM);
+    CHECK(tabela_processos[0].pid_esperado == 0);
+    CHECK(F[0] == 0);          /* o acordado leva 0 ("o esperado morreu") em r0 */
+    CHECK(ret == 0);
+
+    /* o 3 é morto por OUTRO processo; o 2 esperava por ele: acorda, e o atual segue */
+    reset();
+    poe(0, 1, EXECUCAO);
+    poe(1, 2, BLOQUEADO);
+    tabela_processos[1].motivo_bloqueio = ESPERA;
+    tabela_processos[1].pid_esperado = 3;
+    poe(2, 3, PRONTO);
+    processo_execucao = 0;
+    poe_F(); memcpy(F0, F, sizeof F);
+    CHECK(kernel_mata_proc(3, F) == 3);
+    CHECK(tabela_processos[2].estado == LIVRE);
+    CHECK(tabela_processos[1].estado == PRONTO);
+    CHECK(tabela_processos[1].quadro[0] == 0);
+    CHECK(processo_execucao == 0);
+    CHECK(quadros_iguais(F, F0));
+
+    /* quem espera OUTRO pid não acorda */
+    reset();
+    poe(0, 1, EXECUCAO);
+    poe(1, 2, BLOQUEADO);
+    tabela_processos[1].motivo_bloqueio = ESPERA;
+    tabela_processos[1].pid_esperado = 4;
+    poe(2, 3, PRONTO); poe(3, 4, PRONTO);
+    processo_execucao = 0;
+    kernel_mata_proc(3, F);
+    CHECK(tabela_processos[1].estado == BLOQUEADO);
+    CHECK(tabela_processos[1].pid_esperado == 4);
+}
+
+static void bloqueia_lendo(int idx, int pid) {
+    poe(idx, pid, BLOQUEADO);
+    tabela_processos[idx].motivo_bloqueio = LEITURA;
+}
+
+static void t_pendencias_leitura(void) {
+    printf("[trata_pendencias_leitura]\n");
+
+    /* um leitor bloqueado e um caractere: acorda com o caractere em r0 */
+    reset();
+    bloqueia_lendo(0, 1);
+    cons_poe("A");
+    trata_pendencias_leitura();
+    CHECK(tabela_processos[0].estado == PRONTO);
+    CHECK(tabela_processos[0].motivo_bloqueio == NENHUM);
+    CHECK(tabela_processos[0].quadro[0] == 'A');
+    CHECK(cons_chamadas_le == 1);
+
+    /* dois leitores e um caractere: só o de menor índice acorda */
+    reset();
+    bloqueia_lendo(0, 1); bloqueia_lendo(1, 2);
+    cons_poe("A");
+    trata_pendencias_leitura();
+    CHECK(tabela_processos[0].estado == PRONTO);
+    CHECK(tabela_processos[1].estado == BLOQUEADO);
+    CHECK(tabela_processos[1].motivo_bloqueio == LEITURA);
+    CHECK(cons_chamadas_le == 1);
+
+    /* dois leitores e dois caracteres: cada um recebe um, em ordem */
+    reset();
+    bloqueia_lendo(0, 1); bloqueia_lendo(1, 2);
+    cons_poe("xy");
+    trata_pendencias_leitura();
+    CHECK(tabela_processos[0].quadro[0] == 'x');
+    CHECK(tabela_processos[1].quadro[0] == 'y');
+
+    /* ninguém bloqueado lendo: o caractere NÃO pode ser consumido */
+    reset();
+    poe(0, 1, EXECUCAO);
+    cons_poe("A");
+    trata_pendencias_leitura();
+    CHECK(cons_chamadas_le == 0);
+    CHECK(console_disponivel() == 1);
+
+    /* bloqueado por OUTRO motivo não é tocado */
+    reset();
+    poe(0, 1, BLOQUEADO);
+    tabela_processos[0].motivo_bloqueio = ESPERA;
+    cons_poe("A");
+    trata_pendencias_leitura();
+    CHECK(tabela_processos[0].estado == BLOQUEADO);
+    CHECK(cons_chamadas_le == 0);
+
+    /* entrada livre com motivo velho não é acordada */
+    reset();
+    poe(0, 1, LIVRE);
+    tabela_processos[0].motivo_bloqueio = LEITURA;
+    cons_poe("A");
+    trata_pendencias_leitura();
+    CHECK(tabela_processos[0].estado == LIVRE);
+    CHECK(cons_chamadas_le == 0);
+}
+
+
+static void bloqueia_escrevendo(int idx, int pid, char c) {
+    poe(idx, pid, BLOQUEADO);
+    tabela_processos[idx].motivo_bloqueio = ESCRITA;
+    tabela_processos[idx].c_escrita = c;
+}
+
+static void t_console_pronta(void) {
+    printf("[console_pronto_escrita: so o bit 0 vale]\n");
+    int casos[4][2] = { {0x00, 0}, {0x01, 1}, {0x02, 0}, {0x03, 1} };
+    for (int k = 0; k < 4; k++) {
+        cons_estado_val = casos[k][0];
+        CHECK(console_pronto_escrita() == casos[k][1]);
+    }
+    cons_estado_val = 1;
+}
+
+static void t_kernel_escreve(void) {
+    printf("[kernel_escreve: bloqueante]\n");
+    int F0[TAM_QUADRO];
+
+    /* 1. console pronta: escreve na hora e devolve 1, sem trocar de processo */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    poe_F(); memcpy(F0, F, sizeof F);
+    CHECK(kernel_escreve('A', F) == 1);
+    CHECK(strcmp(saida, "A") == 0);
+    CHECK(tabela_processos[0].estado == EXECUCAO);
+    CHECK(processo_execucao == 0);
+    CHECK(quadros_iguais(F, F0));
+
+    /* 2. caractere nulo: ignorado */
+    reset();
+    poe(0, 1, EXECUCAO);
+    processo_execucao = 0;
+    CHECK(kernel_escreve(0, F) == 0);
+    CHECK(saida_n == 0);
+
+    /* 3. console ocupada: bloqueia, guarda o caractere, troca de processo */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    poe_F(); memcpy(F0, F, sizeof F);
+    cons_estado_val = 0;
+    int ret = kernel_escreve('B', F);
+    CHECK(saida_n == 0);                                     /* nada saiu ainda */
+    CHECK(tabela_processos[0].estado == BLOQUEADO);
+    CHECK(tabela_processos[0].motivo_bloqueio == ESCRITA);
+    CHECK(tabela_processos[0].c_escrita == 'B');             /* o caractere ficou guardado */
+    CHECK(quadros_iguais(tabela_processos[0].quadro, F0));
+    CHECK(processo_execucao == 1);
+    CHECK(quadros_iguais(F, tabela_processos[1].quadro));
+    CHECK(ret == F[0]);
+
+    /* 4. a pendência com a console ainda ocupada não escreve */
+    trata_pendencias_escrita();
+    CHECK(saida_n == 0);
+    CHECK(tabela_processos[0].estado == BLOQUEADO);
+
+    /* 5. console pronta de novo: escreve UMA vez e acorda com r0 = 1
+     *    (o mesmo valor que o processo veria se não tivesse bloqueado) */
+    cons_estado_val = 1;
+    trata_pendencias_escrita();
+    CHECK(strcmp(saida, "B") == 0);
+    CHECK(tabela_processos[0].estado == PRONTO);
+    CHECK(tabela_processos[0].motivo_bloqueio == NENHUM);
+    CHECK(tabela_processos[0].quadro[0] == 1);
+    trata_pendencias_escrita();
+    CHECK(strcmp(saida, "B") == 0);                          /* não escreveu de novo */
+
+    /* 6. só o bit 1 ligado ("chegou caractere") NÃO é console pronta */
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    cons_estado_val = 0x02;
+    kernel_escreve('C', F);
+    CHECK(saida_n == 0);
+    CHECK(tabela_processos[0].estado == BLOQUEADO);
+
+    /* 7. ocupada e sem processo atual: -1 e a tabela não muda */
+    reset();
+    poe(0, 1, PRONTO);
+    cons_estado_val = 0;
+    struct Processo snap[NUM_PROCESSOS];
+    memcpy(snap, tabela_processos, sizeof snap);
+    CHECK(kernel_escreve('D', F) == -1);
+    CHECK(memcmp(snap, tabela_processos, sizeof snap) == 0);
+
+    /* 8. matar um escritor bloqueado descarta o caractere */
+    reset();
+    poe(0, 1, EXECUCAO);
+    bloqueia_escrevendo(1, 2, 'Z');
+    processo_execucao = 0;
+    CHECK(kernel_mata_proc(2, F) == 2);
+    cons_estado_val = 1;
+    trata_pendencias_escrita();
+    CHECK(saida_n == 0);
+
+    /* 9. dois escritores, console pronta: saem em ordem de índice, ambos recebem 1 */
+    reset();
+    bloqueia_escrevendo(0, 1, 'a'); bloqueia_escrevendo(1, 2, 'b');
+    trata_pendencias_escrita();
+    CHECK(strcmp(saida, "ab") == 0);
+    CHECK(tabela_processos[0].quadro[0] == 1);
+    CHECK(tabela_processos[1].quadro[0] == 1);
+    CHECK(tabela_processos[0].estado == PRONTO);
+    CHECK(tabela_processos[1].estado == PRONTO);
+}
+
+static void t_so_escalona_escrita(void) {
+    printf("[so_escalona trata as pendencias de escrita]\n");
+
+    /* idle: todos bloqueados escrevendo; no tique seguinte o escritor sai e volta */
+    reset();
+    bloqueia_escrevendo(0, 1, 'k');
+    processo_execucao = -1;
+    poe_F();
+    so_escalona(F);
+    CHECK(strcmp(saida, "k") == 0);
+    CHECK(processo_execucao == 0);
+    CHECK(F[0] == 1);
+
+    /* ordem: o atual acabou de bloquear escrevendo. O salvamento vem ANTES da
+     * pendência; se viesse depois, apagaria o r0 = 1 que a pendência escreveu */
+    reset();
+    bloqueia_escrevendo(0, 1, 'q');
+    processo_execucao = 0;
+    poe_F();
+    so_escalona(F);
+    CHECK(strcmp(saida, "q") == 0);
+    CHECK(tabela_processos[0].quadro[0] == 1);
+    CHECK(F[0] == 1);
+}
+
+/* Este teste descreve onde as pendências devem ser tratadas: dentro do
+ * so_escalona, DEPOIS de salvar o contexto. Ele falha até isso existir. */
+static void t_so_escalona_acorda_leitor(void) {
+    printf("[so_escalona trata as pendencias de leitura]\n");
+
+    /* 1. todos bloqueados (idle) e chega um caractere: no próximo tique o
+     *    leitor volta a rodar, com o caractere no r0 que será restaurado */
+    reset();
+    bloqueia_lendo(0, 1);
+    processo_execucao = -1;
+    poe_F();
+    cons_poe("z");
+    so_escalona(F);
+    CHECK(processo_execucao == 0);
+    CHECK(tabela_processos[0].estado == EXECUCAO);
+    CHECK(F[0] == 'z');
+
+    /* 2. ordem: o atual acabou de bloquear lendo. O contexto dele é salvo ANTES
+     *    de a pendência escrever o caractere no r0 salvo; se fosse depois, o
+     *    salvamento apagaria o caractere (o r0 do quadro é o número da chamada) */
+    reset();
+    bloqueia_lendo(0, 1);
+    processo_execucao = 0;
+    poe_F();
+    cons_poe("q");
+    so_escalona(F);
+    CHECK(tabela_processos[0].quadro[0] == 'q');
+    CHECK(F[0] == 'q');
+}
+
+/* função qualquer, só para ter um endereço de entrada de processo */
+
+/* ---------- fila de prontos ---------- */
+
+/* Invariante: a fila contém EXATAMENTE os processos em PRONTO, sem repetição,
+ * compactada no início (nada depois de uma posição vazia). */
+static int fila_ok(void) {
+    int vistos[NUM_PROCESSOS];
+    memset(vistos, 0, sizeof vistos);
+    int n = 0, vazio = 0;
+    for (int k = 0; k < NUM_PROCESSOS; k++) {
+        int idx = fila_processos[k];
+        if (idx == -1) { vazio = 1; continue; }
+        if (vazio) return 0;                              /* buraco na fila */
+        if (idx < 0 || idx >= NUM_PROCESSOS) return 0;    /* índice inválido */
+        if (vistos[idx]) return 0;                        /* repetido */
+        if (tabela_processos[idx].estado != PRONTO) return 0;
+        vistos[idx] = 1; n++;
+    }
+    int prontos = 0;
+    for (int i = 0; i < NUM_PROCESSOS; i++) if (tabela_processos[i].estado == PRONTO) prontos++;
+    return n == prontos;
+}
+
+/* a fila é exatamente esperado[0..n-1], com o resto vazio (-1) */
+static int fila_igual(const int *esperado, int n) {
+    for (int k = 0; k < NUM_PROCESSOS; k++) {
+        int quero = (k < n) ? esperado[k] : -1;
+        if (fila_processos[k] != quero) return 0;
+    }
+    return 1;
+}
+
+static void cria_n(int n) {
+    for (int i = 0; i < n; i++) kernel_cria_proc(PROG_CONTADOR);
+}
+
+static void t_fila(void) {
+    printf("[fila de prontos]\n");
+
+    /* criação: entram na ordem */
+    reset();
+    cria_n(3);
+    CHECK(fila_igual((int[]){0, 1, 2}, 3));
+    CHECK(fila_ok());
+
+    /* a cabeça vai executar: sai da fila, os demais avançam */
+    muda_estado(0, EXECUCAO);
+    CHECK(fila_igual((int[]){1, 2}, 2));
+    CHECK(fila_ok());
+
+    /* quem perde a CPU por quantum volta para o FIM */
+    muda_estado(0, PRONTO);
+    CHECK(fila_igual((int[]){1, 2, 0}, 3));
+    CHECK(fila_ok());
+
+    /* morte de um PRONTO no meio da fila: sai dela, os de trás avançam */
+    muda_estado(2, LIVRE);
+    CHECK(fila_igual((int[]){1, 0}, 2));
+    CHECK(fila_ok());
+
+    /* quem vai executar NÃO é obrigatoriamente a cabeça: sai ELE da fila */
+    reset();
+    cria_n(3);
+    muda_estado(2, EXECUCAO);
+    CHECK(fila_igual((int[]){0, 1}, 2));
+    CHECK(fila_ok());
+
+    /* fila cheia (8 prontos): remover um do meio não deixa duplicata no fim */
+    reset();
+    cria_n(NUM_PROCESSOS);
+    CHECK(fila_igual((int[]){0, 1, 2, 3, 4, 5, 6, 7}, 8));
+    muda_estado(3, LIVRE);
+    CHECK(fila_igual((int[]){0, 1, 2, 4, 5, 6, 7}, 7));
+    CHECK(fila_ok());
+
+    /* fila cheia: a cabeça executa e o último lugar fica vazio (-1) */
+    reset();
+    cria_n(NUM_PROCESSOS);
+    muda_estado(0, EXECUCAO);
+    CHECK(fila_igual((int[]){1, 2, 3, 4, 5, 6, 7}, 7));
+    CHECK(fila_ok());
+
+    /* mesmo estado: não entra duas vezes */
+    reset();
+    cria_n(1);
+    muda_estado(0, PRONTO);
+    muda_estado(0, PRONTO);
+    CHECK(fila_igual((int[]){0}, 1));
+
+    /* índice inválido: nada muda */
+    reset();
+    cria_n(2);
+    muda_estado(-1, PRONTO);
+    muda_estado(NUM_PROCESSOS, LIVRE);
+    CHECK(fila_igual((int[]){0, 1}, 2));
+
+    /* quem não estava na fila (executando ou bloqueado) morre sem mexer nela */
+    reset();
+    cria_n(3);
+    muda_estado(0, EXECUCAO);
+    muda_estado(0, LIVRE);
+    CHECK(fila_igual((int[]){1, 2}, 2));
+    CHECK(fila_ok());
+
+    /* desbloquear: bloqueado volta para o FIM */
+    reset();
+    cria_n(3);
+    muda_estado(0, EXECUCAO);
+    muda_estado(0, BLOQUEADO);
+    CHECK(fila_igual((int[]){1, 2}, 2));
+    muda_estado(0, PRONTO);
+    CHECK(fila_igual((int[]){1, 2, 0}, 3));
+    CHECK(fila_ok());
+
+    /* reinício (tecla R): estado sujo da execução anterior, fila inclusive */
+    reset();
+    cria_n(4);
+    muda_estado(1, EXECUCAO);
+    fila_processos[0] = 7; fila_processos[5] = 3;     /* lixo */
+    CHECK(inicializa_processos(F) == 0);
+    CHECK(fila_ok());
+    CHECK(tabela_processos[0].pid == PID_INIT);
+}
+
+static void t_pid_diferente_da_entrada(void) {
+    printf("[entrada reaproveitada, pid novo]\n");
+    reset();
+    int p1 = kernel_cria_proc(PROG_CONTADOR);   /* entrada 0 */
+    int p2 = kernel_cria_proc(PROG_CONTADOR);   /* entrada 1 */
+    CHECK(p1 == 1);
+    CHECK(p2 == 2);
+    CHECK(tabela_processos[0].pid == 1);
+    CHECK(tabela_processos[1].pid == 2);
+    CHECK(tabela_processos[1].estado == PRONTO);
+
+    libera_entrada(1);                  /* o processo da entrada 1 morre */
+    int p3 = kernel_cria_proc(PROG_CONTADOR);   /* a entrada 1 é reaproveitada */
+    CHECK(p3 == 3);                     /* mas o pid NÃO */
+    CHECK(tabela_processos[1].pid == 3);
+    CHECK(tabela_processos[1].estado == PRONTO);
+    CHECK(tabela_processos[1].quadro[REG_SR] == SR_PAGINACAO);
+}
+
+
+
+static void t_cria_proc_tabela_cheia(void) {
+    printf("[kernel_cria_proc com a tabela cheia]\n");
+    reset();
+    for (int i = 0; i < NUM_PROCESSOS; i++) CHECK(kernel_cria_proc(PROG_CONTADOR) == i + 1);
+    int antes_pid = next_pid, antes_criados = num_processos_criados;
+    CHECK(kernel_cria_proc(PROG_CONTADOR) == -1);
+    CHECK(next_pid == antes_pid);                    /* nenhum pid gasto à toa */
+    CHECK(num_processos_criados == antes_criados);   /* nem processo contado   */
+}
+
+
+/* =====================================================================
+ * Testes do T2 parte III: quantum, prioridade e métricas
+ * ===================================================================== */
+
+/* avança o relógio n ticks, como se o gancho do relógio disparasse n vezes */
+static void avanca(int n) { for (int i = 0; i < n; i++) so_tick(F); }
+
+/* soma dos tempos de um registro do histórico */
+static int soma_tempos(int pid) {
+    int t = 0;
+    for (int e = 0; e < 4; e++) t += historico_metricas[pid - 1].tempo_total_estado[e];
+    return t;
+}
+
+static void t_overflow_da_prioridade(void) {
+    printf("[prioridade cabe em 16 bits]\n");
+    /* o int do mcc vai até 32767: a conta t_exec*ESCALA_PRIO e (prio+uso) não pode passar disso */
+    CHECK((long)T_QUANTUM * ESCALA_PRIO <= 32767);
+    CHECK(2L * ESCALA_PRIO <= 32767);
+}
+
+static void t_atualiza_prio(void) {
+    printf("[atualiza_prio]\n");
+    reset();
+    poe(0, 1, PRONTO);
+    int ini = ESCALA_PRIO / 2;
+
+    tabela_processos[0].prioridade = ini; quantum_restante = T_QUANTUM;      /* usou 0%   */
+    atualiza_prio(0);
+    CHECK(tabela_processos[0].prioridade == (ini + 0) / 2);
+
+    tabela_processos[0].prioridade = ini; quantum_restante = 0;              /* usou 100% */
+    atualiza_prio(0);
+    CHECK(tabela_processos[0].prioridade == (ini + ESCALA_PRIO) / 2);
+
+    tabela_processos[0].prioridade = ini; quantum_restante = T_QUANTUM / 2;  /* usou 50%  */
+    atualiza_prio(0);
+    CHECK(tabela_processos[0].prioridade == (ini + ESCALA_PRIO / 2) / 2);
+
+    atualiza_prio(-1);                 /* índices inválidos não podem quebrar */
+    atualiza_prio(NUM_PROCESSOS);
+    CHECK(1);
+}
+
+static void t_escolhe_por_prioridade(void) {
+    printf("[escolha por prioridade x round-robin]\n");
+    int salvo = escalonador;
+    for (int e = 0; e < 2; e++) {
+        escalonador = e;
+        reset();
+        poe(0, 1, PRONTO); poe(1, 2, PRONTO); poe(2, 3, PRONTO);
+        tabela_processos[0].prioridade = 800;
+        tabela_processos[1].prioridade = 300;
+        tabela_processos[2].prioridade = 500;
+        poe_F();
+        so_escalona(F);
+        /* RR escolhe a cabeça (0); PRIO escolhe a menor prioridade numérica (1) */
+        CHECK(processo_execucao == (e == ESCALONADOR_PRIO ? 1 : 0));
+        CHECK(quantum_restante == T_QUANTUM);
+        CHECK(fila_ok());
+
+        /* empate: vence quem está antes na fila */
+        reset();
+        poe(0, 1, PRONTO); poe(1, 2, PRONTO);
+        tabela_processos[0].prioridade = 400; tabela_processos[1].prioridade = 400;
+        so_escalona(F);
+        CHECK(processo_execucao == 0);
+    }
+    escalonador = salvo;
+}
+
+static void t_so_tick_quantum(void) {
+    printf("[so_tick: expiração do quantum]\n");
+    int salvo = escalonador;
+    for (int e = 0; e < 2; e++) {
+        escalonador = e;
+        reset();
+        poe(0, 1, PRONTO); poe(1, 2, PRONTO);
+        poe_F();
+        so_escalona(F);
+        CHECK(processo_execucao == 0);
+
+        avanca(T_QUANTUM - 1);
+        CHECK(processo_execucao == 0);
+        CHECK(quantum_restante == 1);
+        CHECK(tempo_total_exec == T_QUANTUM - 1);
+        CHECK(contagem_interrupcoes[RELOGIO] == T_QUANTUM - 1);
+        CHECK(num_preempcoes == 0);
+
+        avanca(1);                                  /* o quantum zera: preempção */
+        CHECK(processo_execucao == 1);
+        CHECK(tabela_processos[0].estado == PRONTO);
+        CHECK(tabela_processos[1].estado == EXECUCAO);
+        CHECK(fila_processos[0] == 0 && fila_processos[1] == -1);
+        CHECK(quantum_restante == T_QUANTUM);
+        CHECK(num_preempcoes == 1);
+        CHECK(tabela_processos[0].num_preempcoes == 1);
+        CHECK(tabela_processos[1].num_preempcoes == 0);
+        for (int i = 0; i < TAM_QUADRO; i++) CHECK(tabela_processos[0].quadro[i] == 100 + i); /* salvou o 0 */
+        for (int i = 0; i < TAM_QUADRO; i++) CHECK(F[i] == 200 + i);                           /* restaurou o 1 */
+
+        avanca(T_QUANTUM);                          /* volta ao 0 (empate de prio => ordem da fila) */
+        CHECK(processo_execucao == 0);
+        CHECK(num_preempcoes == 2);
+        CHECK(fila_ok());
+    }
+    escalonador = salvo;
+}
+
+static void t_so_tick_fila_vazia(void) {
+    printf("[so_tick: único pronto expira o quantum]\n");
+    reset();
+    poe(0, 1, PRONTO);
+    poe_F();
+    so_escalona(F);
+    avanca(T_QUANTUM);
+    /* continua rodando, com quantum novo. DECISÃO ATUAL: a expiração conta como preempção
+     * mesmo sem troca real. Se mudar a decisão, mude estas duas linhas. */
+    CHECK(processo_execucao == 0);
+    CHECK(tabela_processos[0].estado == EXECUCAO);
+    CHECK(quantum_restante == T_QUANTUM);
+    CHECK(num_preempcoes == 1);
+    for (int i = 0; i < TAM_QUADRO; i++) CHECK(F[i] == 100 + i);
+    CHECK(fila_ok());
+}
+
+static void t_so_tick_acordado_e_preemptado(void) {
+    printf("[so_tick: acordado e preemptado no mesmo tique]\n");
+    int salvo = escalonador;
+    for (int e = 0; e < 2; e++) {
+        escalonador = e;
+        reset();
+        poe(0, 1, PRONTO);
+        poe(1, 2, BLOQUEADO); tabela_processos[1].motivo_bloqueio = LEITURA;
+        poe(2, 3, PRONTO);
+        poe_F();
+        so_escalona(F);                              /* fila [0,2]; executa o 0 */
+        CHECK(processo_execucao == 0);
+        avanca(T_QUANTUM - 1);
+        cons_poe("Z");
+        avanca(1);
+        /* as pendências rodam ANTES do rebaixamento: fila [2,1,0] */
+        CHECK(processo_execucao == 2);
+        CHECK(fila_processos[0] == 1 && fila_processos[1] == 0 && fila_processos[2] == -1);
+        CHECK(tabela_processos[1].estado == PRONTO);
+        CHECK(tabela_processos[1].quadro[0] == 'Z');
+        CHECK(fila_ok());
+    }
+    escalonador = salvo;
+}
+
+static void t_so_tick_idle(void) {
+    printf("[so_tick: sem processo (idle)]\n");
+    reset();
+    poe_F();
+    processo_execucao = -1;
+    avanca(3);
+    CHECK(tempo_total_exec == 3);
+    CHECK(tempo_total_ocioso == 3);
+    CHECK(processo_execucao == -1);
+    CHECK(quantum_restante == 0);
+    CHECK(F[REG_IP] == (int)idle_loop);
+    CHECK(F[REG_SP] == (int)&idle_pilha[TAM_QUADRO]);
+
+    /* um leitor bloqueado acorda durante o idle */
+    poe(0, 1, BLOQUEADO); tabela_processos[0].motivo_bloqueio = LEITURA;
+    cons_poe("k");
+    avanca(1);
+    CHECK(tempo_total_ocioso == 4);                  /* o tique começou ocioso */
+    CHECK(processo_execucao == 0);
+    CHECK(F[0] == 'k');
+}
+
+static void t_prioridade_io_vs_cpu(void) {
+    printf("[prioridade: quem bloqueia cedo passa na frente]\n");
+    int salvo = escalonador;
+    for (int e = 0; e < 2; e++) {
+        escalonador = e;
+        reset();
+        poe(0, 1, PRONTO); poe(1, 2, PRONTO); poe(2, 3, PRONTO);   /* A (CPU), B (E/S), C (CPU) */
+        poe_F();
+        so_escalona(F);
+        CHECK(processo_execucao == 0);
+        avanca(T_QUANTUM);                           /* A gasta o quantum todo e sofre preempção */
+        CHECK(processo_execucao == 1);               /* B */
+        avanca(1);
+        kernel_le(F);                                /* B pede entrada, não há nada: bloqueia cedo */
+        CHECK(tabela_processos[1].estado == BLOQUEADO);
+        CHECK(processo_execucao == 2);               /* C */
+        CHECK(tabela_processos[1].prioridade < tabela_processos[0].prioridade);
+
+        cons_poe("x");
+        avanca(T_QUANTUM);                           /* B acorda no 1º tique; C esgota o quantum */
+        CHECK(tabela_processos[1].quadro[0] == 'x');
+        /* fila: [A,B,C]. RR escolhe A. PRIO escolhe B (prio baixa, pois bloqueou cedo). */
+        CHECK(processo_execucao == (e == ESCALONADOR_PRIO ? 1 : 0));
+        CHECK(fila_ok());
+    }
+    escalonador = salvo;
+}
+
+static void t_metricas_muda_estado(void) {
+    printf("[métricas: contabilidade em muda_estado]\n");
+    reset();
+    tempo_total_exec = 5;
+    int pid = kernel_cria_proc(PROG_CONTADOR);               /* entrada 0, nasce no tick 5 */
+    struct Processo *p = &tabela_processos[0];
+    CHECK(pid == 1);
+    CHECK(num_processos_criados == 1);
+    CHECK(p->data_criacao == 5);
+    CHECK(p->num_vezes_estado[PRONTO] == 1);
+
+    tempo_total_exec = 8;  muda_estado(0, EXECUCAO);          /* 3 ticks pronto */
+    CHECK(p->tempo_total_estado[PRONTO] == 3);
+    CHECK(p->num_respostas == 0);                             /* 1ª vez: não é "resposta" */
+    tempo_total_exec = 10; muda_estado(0, BLOQUEADO);         /* 2 executando */
+    CHECK(p->tempo_total_estado[EXECUCAO] == 2);
+    tempo_total_exec = 15; muda_estado(0, PRONTO);            /* 5 bloqueado */
+    CHECK(p->tempo_total_estado[BLOQUEADO] == 5);
+    CHECK(p->esperando_resposta == TRUE);
+    tempo_total_exec = 17; muda_estado(0, EXECUCAO);          /* 2 pronto: tempo de resposta */
+    CHECK(p->tempo_total_estado[PRONTO] == 5);
+    CHECK(p->tempo_resposta_total == 2 && p->num_respostas == 1);
+    CHECK(p->esperando_resposta == FALSE);
+    CHECK(p->num_vezes_estado[PRONTO] == 2);
+    CHECK(p->num_vezes_estado[EXECUCAO] == 2);
+    CHECK(p->num_vezes_estado[BLOQUEADO] == 1);
+
+    tempo_total_exec = 20;
+    CHECK(libera_entrada(0) == 1);                            /* devolve o pid que morreu */
+    struct MetricasProcessos *m = &historico_metricas[0];
+    CHECK(m->pid == 1);
+    CHECK(m->tempo_retorno == 15);
+    CHECK(soma_tempos(1) == m->tempo_retorno);                /* invariante */
+    CHECK(m->tempo_total_estado[PRONTO] == 5);
+    CHECK(m->tempo_total_estado[EXECUCAO] == 5);
+    CHECK(m->tempo_total_estado[BLOQUEADO] == 5);
+    CHECK(m->tempo_medio_resposta == 2);
+    CHECK(tabela_processos[0].pid == 0 && tabela_processos[0].estado == LIVRE);
+}
+
+static void t_metricas_sem_resposta(void) {
+    printf("[métricas: processo que nunca bloqueou]\n");
+    reset();
+    kernel_cria_proc(PROG_CONTADOR);
+    tempo_total_exec = 4; muda_estado(0, EXECUCAO);
+    tempo_total_exec = 9;
+    libera_entrada(0);                                        /* não pode dividir por zero */
+    CHECK(historico_metricas[0].pid == 1);
+    CHECK(historico_metricas[0].tempo_medio_resposta == 0);
+    CHECK(historico_metricas[0].tempo_retorno == 9);
+    CHECK(soma_tempos(1) == 9);
+}
+
+static void t_metricas_entrada_reaproveitada(void) {
+    printf("[métricas: entrada reaproveitada não herda lixo]\n");
+    reset();
+    kernel_cria_proc(PROG_CONTADOR);
+    struct Processo *p = &tabela_processos[0];
+    p->num_preempcoes = 3; p->tempo_total_estado[PRONTO] = 99; p->num_vezes_estado[EXECUCAO] = 7;
+    p->num_respostas = 4; p->tempo_resposta_total = 40; p->esperando_resposta = TRUE;
+    libera_entrada(0);
+
+    tempo_total_exec = 30;
+    int pid = kernel_cria_proc(PROG_CONTADOR);                        /* mesma entrada 0, pid novo */
+    CHECK(pid == 2);
+    CHECK(p->data_criacao == 30);
+    CHECK(p->num_preempcoes == 0);
+    for (int e = 0; e < 4; e++) CHECK(p->tempo_total_estado[e] == 0);
+    CHECK(p->num_vezes_estado[EXECUCAO] == 0);
+    CHECK(p->num_vezes_estado[PRONTO] == 1);
+    CHECK(p->num_respostas == 0 && p->tempo_resposta_total == 0 && p->esperando_resposta == FALSE);
+    CHECK(p->tick_ultimo_estado == 30);
+}
+
+static void t_metricas_invariantes(void) {
+    printf("[métricas: invariantes ao longo de uma execução]\n");
+    int salvo = escalonador;
+    for (int e = 0; e < 2; e++) {
+        escalonador = e;
+        /* cenário: A e B competem; A lê da console (bloqueia, idle, acorda) */
+        reset();
+        poe(0, 1, PRONTO);
+        poe_F();
+        so_escalona(F);
+        avanca(1);
+        kernel_le(F);                                /* bloqueia: ninguém pronto => idle */
+        CHECK(processo_execucao == -1);
+        avanca(5);
+        cons_poe("q");
+        avanca(1);                                   /* acorda no idle */
+        CHECK(processo_execucao == 0);
+        avanca(2);
+        encerra_processos();
+        CHECK(halt_chamado == 1);
+        CHECK(todas_livres());
+        CHECK(tempo_total_exec == 9);
+        CHECK(tempo_total_ocioso == 6);
+        CHECK(historico_metricas[0].tempo_retorno == 9);
+        CHECK(soma_tempos(1) == historico_metricas[0].tempo_retorno);
+        CHECK(historico_metricas[0].tempo_total_estado[EXECUCAO] + tempo_total_ocioso == tempo_total_exec);
+        CHECK(historico_metricas[0].tempo_total_estado[BLOQUEADO] == 6);
+        CHECK(strstr(saida, "Fim do S.O.") != NULL);
+
+        /* cenário com preempção: 3 processos, soma de tempos de execução + ocioso = total */
+        reset();
+        poe(0, 1, PRONTO); poe(1, 2, PRONTO); poe(2, 3, PRONTO);
+        poe_F();
+        so_escalona(F);
+        avanca(3 * T_QUANTUM + 4);
+        encerra_processos();
+        int soma_exec = 0;
+        for (int pid = 1; pid <= 3; pid++) {
+            CHECK(historico_metricas[pid - 1].pid == pid);
+            CHECK(historico_metricas[pid - 1].tempo_retorno == tempo_total_exec);
+            CHECK(soma_tempos(pid) == historico_metricas[pid - 1].tempo_retorno);
+            soma_exec += historico_metricas[pid - 1].tempo_total_estado[EXECUCAO];
+        }
+        CHECK(soma_exec + tempo_total_ocioso == tempo_total_exec);
+        CHECK(num_preempcoes == (3 * T_QUANTUM + 4) / T_QUANTUM);   /* uma expiração a cada T_QUANTUM ticks */
+    }
+    escalonador = salvo;
+}
+
+static void t_contagem_syscalls(void) {
+    printf("[contagem de chamadas de sistema]\n");
+    reset();
+    poe(0, 1, EXECUCAO); poe(1, 2, PRONTO);
+    processo_execucao = 0;
+    poe_F();
+    int c = contagem_interrupcoes[SYSCALL];
+
+    kernel_escreve('\0', F);        CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* conta mesmo sem fazer nada */
+    kernel_escreve('a', F);         CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;
+    kernel_espera_proc(99, F);      CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* erro também conta */
+    kernel_mata_proc(99, F);        CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;
+    kernel_cria_proc(PROG_CONTADOR);        CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* sucesso */
+    for (int i = 0; i < NUM_PROCESSOS; i++) kernel_cria_proc(PROG_CONTADOR);
+    c = contagem_interrupcoes[SYSCALL];
+    kernel_cria_proc(PROG_CONTADOR);        CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* tabela cheia */
+    cons_poe("a");
+    kernel_le(F);                   CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* com caractere */
+    kernel_le(F);                   CHECK(contagem_interrupcoes[SYSCALL] == c + 1); c++;   /* bloqueando */
+}
+
+static void t_reinicio_limpa_metricas(void) {
+    printf("[reinício: sobras do boot anterior não vão para o histórico]\n");
+    reset();
+    /* sobras de uma execução anterior (a memória não é zerada no reinício) */
+    poe(2, 5, PRONTO); poe(4, 6, BLOQUEADO); poe(6, MAX_HISTORICO + 4, PRONTO);  /* pid fora do histórico */
+    tempo_total_exec = 123; num_preempcoes = 9; contagem_interrupcoes[RELOGIO] = 77;
+    num_processos_criados = 6;
+    CHECK(inicializa_processos(F) == 0);
+    CHECK(tabela_processos[0].pid == PID_INIT);
+    CHECK(num_processos_criados == 1);                       /* só o init */
+    CHECK(tempo_total_exec == 0 && tempo_total_ocioso == 0 && num_preempcoes == 0);
+    CHECK(contagem_interrupcoes[RELOGIO] == 0);
+    CHECK(contagem_interrupcoes[BOOT] == 1);
+    for (int i = 0; i < MAX_HISTORICO; i++) CHECK(historico_metricas[i].pid == 0);  /* histórico vazio */
+    CHECK(fila_ok());
+}
+
+static void t_historico_limite(void) {
+    printf("[histórico: limites do vetor]\n");
+    /* o último pid que cabe é MAX_HISTORICO (índice MAX_HISTORICO-1) */
+    reset();
+    next_pid = MAX_HISTORICO;
+    int pid = kernel_cria_proc(PROG_CONTADOR);
+    CHECK(pid == MAX_HISTORICO);
+    libera_entrada(0);
+    CHECK(historico_metricas[MAX_HISTORICO - 1].pid == MAX_HISTORICO);
+
+    /* o seguinte NÃO cabe: tem que ser ignorado sem escrever fora do vetor */
+    reset();
+    next_pid = MAX_HISTORICO + 1;
+    int g2 = num_processos_criados, g3 = tempo_total_ocioso, g4 = num_preempcoes;
+    int g5 = quantum_restante, g6 = contagem_interrupcoes[0];
+    pid = kernel_cria_proc(PROG_CONTADOR);
+    CHECK(pid == MAX_HISTORICO + 1);
+    g2++;
+    libera_entrada(0);
+    CHECK(num_processos_criados == g2);
+    CHECK(tempo_total_ocioso == g3 && num_preempcoes == g4 && quantum_restante == g5);
+    CHECK(contagem_interrupcoes[0] == g6);
+    CHECK(tabela_processos[0].estado == LIVRE && tabela_processos[0].pid == 0);
+}
+
+
+/* =====================================================================
+ * print_metricas: formato, valores, paginação e integração com encerra
+ * ===================================================================== */
+
+static void preenche_hist(int pid, int ret, int pre, int resp, int v0, int v1, int v2, int t0, int t1, int t2) {
+    struct MetricasProcessos *m = &historico_metricas[pid - 1];
+    m->pid = pid; m->tempo_retorno = ret; m->num_preempcoes = pre; m->tempo_medio_resposta = resp;
+    m->num_vezes_estado[PRONTO] = v0; m->num_vezes_estado[EXECUCAO] = v1; m->num_vezes_estado[BLOQUEADO] = v2;
+    m->tempo_total_estado[PRONTO] = t0; m->tempo_total_estado[EXECUCAO] = t1; m->tempo_total_estado[BLOQUEADO] = t2;
+}
+
+static void t_print_metricas_formato(void) {
+    printf("[print_metricas: formato e valores]\n");
+    reset();
+    num_processos_criados = 7; num_preempcoes = 4; tempo_total_exec = 123; tempo_total_ocioso = 9;
+    contagem_interrupcoes[BOOT] = 1; contagem_interrupcoes[SYSCALL] = 31; contagem_interrupcoes[CONSOLE] = 2;
+    contagem_interrupcoes[DISCO] = 0; contagem_interrupcoes[RELOGIO] = 120;
+    preenche_hist(2, 15, 1, 2, 3, 4, 5, 6, 7, 8);
+    preenche_hist(5, 40, 0, 0, 1, 1, 0, 0, 40, 0);
+    print_metricas();
+
+    CHECK(strstr(saida, "=== METRICAS DO S.O. ===") != NULL);
+    CHECK(strstr(saida, "Processos criados: 7  |  Preempcoes: 4\n") != NULL);
+    CHECK(strstr(saida, "Tempo execucao (ticks): 123  |  Tempo ocioso: 9\n") != NULL);
+    CHECK(strstr(saida, "Interrupcoes -> Boot:1 Sys:31 Con:2 Dsk:0 Rel:120 Pag:0\n") != NULL);
+    /* a ordem dos campos P/E/B tem que bater com os estados */
+    CHECK(strstr(saida, "PID 2 | Retorno:15 | Preemp:1 | Resp.Med:2 | Vezes(P/E/B):3/4/5 | Tempo(P/E/B):6/7/8\n") != NULL);
+    CHECK(strstr(saida, "PID 5 | Retorno:40 | Preemp:0 | Resp.Med:0 | Vezes(P/E/B):1/1/0 | Tempo(P/E/B):0/40/0\n") != NULL);
+    CHECK(strstr(saida, "PID 3 ") == NULL && strstr(saida, "PID 1 ") == NULL);   /* só quem tem registro */
+    CHECK(strstr(saida, "PID 2 ") < strstr(saida, "PID 5 "));                    /* em ordem de pid */
+    CHECK(strstr(saida, "Fim do S.O.") != NULL);                                 /* o teste de regressão do init.c */
+    /* uma pausa, depois do bloco geral e antes do primeiro processo */
+    CHECK(pausas == 1);
+    CHECK(saida + pausa_pos[0] <= strstr(saida, "PID 2 "));
+    CHECK(strstr(saida, "-- Pressione") != NULL && strstr(saida, "-- Pressione") < saida + pausa_pos[0]);
+}
+
+static void t_print_metricas_paginacao(void) {
+    printf("[print_metricas: paginação de 4 em 4]\n");
+    int n_proc[]  = { 0, 1, 4, 5, 8, 9, 16 };
+    int esperado[] = { 1, 1, 1, 2, 2, 3, 4 };    /* 1 pausa geral + 1 a cada 4, menos depois do último */
+    for (int k = 0; k < 7; k++) {
+        reset();
+        for (int pid = 1; pid <= n_proc[k]; pid++) preenche_hist(pid, pid, 0, 0, 1, 1, 0, 0, pid, 0);
+        print_metricas();
+        CHECK(pausas == esperado[k]);
+        CHECK(strstr(saida, "Fim do S.O.") != NULL);
+        for (int pid = 1; pid <= n_proc[k]; pid++) {     /* ninguém some entre as páginas */
+            char buf[32]; snprintf(buf, sizeof buf, "PID %d |", pid);
+            CHECK(strstr(saida, buf) != NULL);
+        }
+    }
+    /* a segunda pausa cai entre o 4º e o 5º processo */
+    reset();
+    for (int pid = 1; pid <= 5; pid++) preenche_hist(pid, pid, 0, 0, 1, 1, 0, 0, pid, 0);
+    print_metricas();
+    CHECK(pausas == 2);
+    CHECK(strstr(saida, "PID 4 |") < saida + pausa_pos[1]);
+    CHECK(saida + pausa_pos[1] <= strstr(saida, "PID 5 |"));
+    /* registros vazios no meio do vetor são pulados e não contam para a página */
+    reset();
+    preenche_hist(1, 1, 0, 0, 1, 1, 0, 0, 1, 0);
+    preenche_hist(9, 9, 0, 0, 1, 1, 0, 0, 9, 0);
+    print_metricas();
+    CHECK(pausas == 1);
+}
+
+static void t_print_metricas_pelo_encerra(void) {
+    printf("[print_metricas: chamado por encerra_processos com dados reais]\n");
+    reset();
+    for (int i = 0; i < 3; i++) CHECK(kernel_cria_proc(PROG_CONTADOR) == i + 1);
+    so_escalona(F);
+    avanca(3 * T_QUANTUM + 4);
+    int total_ticks = tempo_total_exec;
+    encerra_processos();
+    CHECK(halt_chamado == 1);
+    CHECK(pausas == 1);                                   /* 3 processos: cabem numa página */
+    char esperado[64];
+    snprintf(esperado, sizeof esperado, "Processos criados: 3  |  Preempcoes: %d\n", num_preempcoes);
+    CHECK(strstr(saida, esperado) != NULL);
+    snprintf(esperado, sizeof esperado, "Tempo execucao (ticks): %d  |  Tempo ocioso: 0\n", total_ticks);
+    CHECK(strstr(saida, esperado) != NULL);
+    snprintf(esperado, sizeof esperado, "Rel:%d ", total_ticks);
+    CHECK(strstr(saida, esperado) != NULL);               /* um tique do relógio por avanca() */
+    for (int pid = 1; pid <= 3; pid++) {
+        snprintf(esperado, sizeof esperado, "PID %d | Retorno:%d |", pid, total_ticks);
+        CHECK(strstr(saida, esperado) != NULL);
+    }
+    CHECK(strstr(saida, "Fim do S.O.") != NULL);
+    CHECK(todas_livres());
+}
+
+
+static void t_print_metricas_sem_paginacao(void) {
+    printf("[print_metricas: paginas_metricas desligada]\n");
+    int n_proc[] = { 0, 1, 4, 5, 9, 16 };
+    for (int k = 0; k < 6; k++) {
+        reset();
+        paginas_metricas = FALSE;
+        for (int pid = 1; pid <= n_proc[k]; pid++) preenche_hist(pid, pid, 0, 0, 1, 1, 0, 0, pid, 0);
+        print_metricas();
+        CHECK(pausas == 0);                                   /* nunca espera tecla */
+        CHECK(strstr(saida, "Pressione") == NULL);
+        CHECK(strstr(saida, "Mais processos") == NULL);
+        CHECK(strstr(saida, "=== METRICAS DO S.O. ===") != NULL);
+        CHECK(strstr(saida, "Interrupcoes ->") != NULL);
+        CHECK(strstr(saida, "Fim do S.O.") != NULL);
+        for (int pid = 1; pid <= n_proc[k]; pid++) {          /* a lista sai inteira, de uma vez */
+            char buf[32]; snprintf(buf, sizeof buf, "PID %d |", pid);
+            CHECK(strstr(saida, buf) != NULL);
+        }
+    }
+
+    /* pelo caminho real de encerramento, também sem esperar */
+    reset();
+    paginas_metricas = FALSE;
+    for (int i = 0; i < 6; i++) kernel_cria_proc(PROG_CONTADOR);
+    so_escalona(F);
+    avanca(2 * T_QUANTUM);
+    encerra_processos();
+    CHECK(halt_chamado == 1);
+    CHECK(pausas == 0);
+    for (int pid = 1; pid <= 6; pid++) {
+        char buf[32]; snprintf(buf, sizeof buf, "PID %d |", pid);
+        CHECK(strstr(saida, buf) != NULL);
+    }
+
+    /* o padrão (ligada) volta a pausar: a flag não "vaza" entre execuções */
+    reset();
+    CHECK(paginas_metricas == TRUE);
+    preenche_hist(1, 1, 0, 0, 1, 1, 0, 0, 1, 0);
+    print_metricas();
+    CHECK(pausas == 1);
+}
+
+
+/* =====================================================================
+ * T3: processos paginados, programas carregados do disco
+ * ===================================================================== */
+
+/* quantos quadros o programa pede: 1 (tabela) + código + (código + 1) de dados */
+static int quadros_do_programa(int paginas_codigo) { return 1 + paginas_codigo + paginas_codigo + 1; }
+
+static int *pt_do_processo(int idx) { return mem_sim[tabela_processos[idx].pt]; }
+
+static void t_cria_proc_paginado(void) {
+    printf("[T3: kernel_cria_proc monta o espaço de endereçamento]\n");
+    reset();
+    int pid = kernel_cria_proc(PROG_INIT);                    /* 600 bytes = 2 páginas de código */
+    CHECK(pid == 1);
+    struct Processo *p = &tabela_processos[0];
+    CHECK(p->estado == PRONTO && p->programa == PROG_INIT);
+    CHECK(quadros_alocados == quadros_do_programa(2));
+    CHECK(p->pt >= PRIMEIRO_LIVRE_TESTE && p->pt < MAX_QUADROS);
+    CHECK(p->quadro[REG_PT] == p->pt * TAM_QUADRO_MEM);       /* s4 = endereço físico da tabela */
+    CHECK(p->quadro[REG_IP] == IP_INICIAL);                   /* pula a palavra de cabeçalho */
+    CHECK(p->quadro[REG_SR] == SR_PAGINACAO);
+    CHECK(p->quadro[REG_SP] == 3 * TAM_QUADRO_MEM);           /* topo da 3ª página de dados (a de pilha) */
+
+    int *pt = pt_do_processo(0);
+    CHECK(pt_tipo(pt[0]) == PAG_LEITURA && pt_tipo(pt[1]) == PAG_LEITURA);
+    CHECK(pt_tipo(pt[2]) == PAG_AUSENTE);                     /* além do código: ausente */
+    for (int i = 0; i < 3; i++) CHECK(pt_tipo(pt[PT_DADOS_BASE + i]) == PAG_ESCRITA_MOD);
+    CHECK(pt_tipo(pt[PT_DADOS_BASE + 3]) == PAG_AUSENTE);
+    int n_mapeadas = 0;
+    for (int i = 0; i < PT_ENTRADAS; i++) if (pt_tipo(pt[i]) != PAG_AUSENTE) n_mapeadas++;
+    CHECK(n_mapeadas == 6);                                   /* 2 de código + 3 de dados + o alias só leitura */
+    CHECK(pt_tipo(pt[PT_DADOS_BASE + PAGINA_SO_LEITURA]) == PAG_LEITURA);
+    CHECK(pt_quadro(pt[PT_DADOS_BASE + PAGINA_SO_LEITURA]) == pt_quadro(pt[0]));   /* é o mesmo quadro do código */
+
+    /* o código veio do disco: setor 0 e setor 1 da trilha do programa */
+    CHECK(disco_leituras == 2);
+    CHECK(mem_ptr(pt_quadro(pt[0]))[0] == 600);               /* cabeçalho: tamanho do módulo */
+    CHECK(mem_ptr(pt_quadro(pt[0]))[1] == PROG_INIT * 100 + 0 + 1);
+    CHECK(mem_ptr(pt_quadro(pt[1]))[1] == PROG_INIT * 100 + 1 + 1);
+    /* os dados começam zerados (o simulador não zera a memória: o kernel tem que zerar) */
+    for (int i = 0; i < 3; i++) {
+        int *d = mem_ptr(pt_quadro(pt[PT_DADOS_BASE + i]));
+        int sujo = 0;
+        for (int j = 0; j < TAM_QUADRO_MEM / 2; j++) if (d[j] != 0) sujo++;
+        CHECK(sujo == 0);
+    }
+    /* a tabela de páginas não é nenhum dos quadros que ela mapeia, e nenhum quadro se repete */
+    int vistos[MAX_QUADROS]; memset(vistos, 0, sizeof vistos);
+    vistos[p->pt] = 1;
+    int repetido = 0;
+    for (int i = 0; i < PT_ENTRADAS; i++) if (pt_tipo(pt[i]) != PAG_AUSENTE) {
+        if (vistos[pt_quadro(pt[i])]) repetido++;
+        vistos[pt_quadro(pt[i])] = 1;
+    }
+    CHECK(repetido == 1);                                     /* só o alias repete um quadro (o do código) */
+    for (int q = 0; q < MAX_QUADROS; q++) CHECK(quadro_ocupado[q] == (q < PRIMEIRO_LIVRE_TESTE || vistos[q]));
+    CHECK(num_processos_criados == 1);
+}
+
+static void t_programas_diferentes(void) {
+    printf("[T3: tamanhos diferentes de programa]\n");
+    reset();
+    CHECK(kernel_cria_proc(PROG_CONTADOR) == 1);              /* 1 página de código */
+    CHECK(quadros_alocados == quadros_do_programa(1));
+    CHECK(pt_tipo(pt_do_processo(0)[0]) == PAG_LEITURA && pt_tipo(pt_do_processo(0)[1]) == PAG_AUSENTE);
+    CHECK(tabela_processos[0].quadro[REG_SP] == 2 * TAM_QUADRO_MEM);
+    disco_tamanho[PROG_SEGFAULT] = 512;                       /* exatamente 1 página: não pode virar 2 */
+    CHECK(kernel_cria_proc(PROG_SEGFAULT) == 2);
+    CHECK(quadros_alocados == 2 * quadros_do_programa(1));
+    disco_tamanho[PROG_ESCRITA_CODIGO] = 513;                 /* 1 byte a mais: 2 páginas */
+    CHECK(kernel_cria_proc(PROG_ESCRITA_CODIGO) == 3);
+    CHECK(quadros_alocados == 2 * quadros_do_programa(1) + quadros_do_programa(2));
+    disco_tamanho[PROG_INIT] = 18 * TAM_QUADRO_MEM;           /* o maior que cabe numa trilha */
+    CHECK(kernel_cria_proc(PROG_INIT) == 4);
+}
+
+static void t_mesmo_binario_dados_isolados(void) {
+    printf("[T3: o mesmo programa em dois processos tem dados isolados]\n");
+    reset();
+    int a = kernel_cria_proc(PROG_CONTADOR);
+    int b = kernel_cria_proc(PROG_CONTADOR);
+    CHECK(a == 1 && b == 2);
+    int *pa = pt_do_processo(0), *pb = pt_do_processo(1);
+    CHECK(tabela_processos[0].pt != tabela_processos[1].pt);
+    for (int i = 0; i < PT_ENTRADAS; i++) {                   /* nenhum quadro compartilhado entre os dois */
+        if (pt_tipo(pa[i]) == PAG_AUSENTE) continue;
+        for (int j = 0; j < PT_ENTRADAS; j++) {
+            if (pt_tipo(pb[j]) == PAG_AUSENTE) continue;
+            CHECK(pt_quadro(pa[i]) != pt_quadro(pb[j]));
+        }
+    }
+    /* mesmo conteúdo de código (a cópia veio da mesma trilha do disco) */
+    CHECK(mem_ptr(pt_quadro(pa[0]))[0] == mem_ptr(pt_quadro(pb[0]))[0]);
+    CHECK(mem_ptr(pt_quadro(pa[0]))[1] == mem_ptr(pt_quadro(pb[0]))[1]);
+    /* escrever nos dados de um não aparece no outro */
+    mem_ptr(pt_quadro(pa[PT_DADOS_BASE + 0]))[3] = 777;
+    CHECK(mem_ptr(pt_quadro(pb[PT_DADOS_BASE + 0]))[3] == 0);
+    /* cada processo tem a própria tabela no próprio s4 */
+    CHECK(tabela_processos[0].quadro[REG_PT] != tabela_processos[1].quadro[REG_PT]);
+}
+
+static void t_cria_proc_erros(void) {
+    printf("[T3: erros na criação não vazam quadros nem pids]\n");
+    int invalidos[4] = { -1, NUM_PROGRAMAS, NUM_PROGRAMAS + 5, 32767 };
+    for (int k = 0; k < 4; k++) {
+        reset();
+        CHECK(kernel_cria_proc(invalidos[k]) == -1);
+        CHECK(quadros_alocados == 0 && next_pid == 1 && num_processos_criados == 0 && disco_leituras == 0);
+    }
+    /* sem memória no meio da carga: tudo que já tinha sido alocado volta */
+    for (int limite = 0; limite < quadros_do_programa(2); limite++) {
+        reset();
+        limite_quadros = limite;
+        CHECK(kernel_cria_proc(PROG_INIT) == -1);
+        CHECK(quadros_alocados == 0);
+        CHECK(next_pid == 1 && num_processos_criados == 0);
+        CHECK(tabela_processos[0].estado == LIVRE);
+    }
+    reset();
+    limite_quadros = quadros_do_programa(2);                  /* o mínimo que basta */
+    CHECK(kernel_cria_proc(PROG_INIT) == 1);
+    CHECK(kernel_cria_proc(PROG_CONTADOR) == -1);             /* e agora não sobra nada */
+    CHECK(quadros_alocados == quadros_do_programa(2) && next_pid == 2);
+    /* erro de leitura do disco, na 1ª e na 2ª página */
+    for (int falha = 1; falha <= 2; falha++) {
+        reset();
+        disco_falha_na_leitura = falha;
+        CHECK(kernel_cria_proc(PROG_INIT) == -1);
+        CHECK(quadros_alocados == 0 && next_pid == 1);
+    }
+    /* cabeçalho inválido: tamanho zero, só o cabeçalho, ou maior que uma trilha */
+    int ruins[4] = { 0, IP_INICIAL, 18 * TAM_QUADRO_MEM + 1, -5 };
+    for (int k = 0; k < 4; k++) {
+        reset();
+        disco_tamanho[PROG_INIT] = ruins[k];
+        CHECK(kernel_cria_proc(PROG_INIT) == -1);
+        CHECK(quadros_alocados == 0 && next_pid == 1);
+    }
+    /* tabela de processos cheia: não gasta quadro nenhum */
+    reset();
+    for (int i = 0; i < NUM_PROCESSOS; i++) CHECK(kernel_cria_proc(PROG_CONTADOR) == i + 1);
+    int antes = quadros_alocados, lidos = disco_leituras;
+    CHECK(kernel_cria_proc(PROG_CONTADOR) == -1);
+    CHECK(quadros_alocados == antes && disco_leituras == lidos);
+}
+
+static void t_morte_devolve_quadros(void) {
+    printf("[T3: a morte do processo devolve todos os quadros]\n");
+    /* a. um processo mata outro */
+    reset();
+    kernel_cria_proc(PROG_INIT); kernel_cria_proc(PROG_CONTADOR); kernel_cria_proc(PROG_ESCRITA_CODIGO);
+    int total_3 = quadros_do_programa(2) + quadros_do_programa(1) + quadros_do_programa(2);
+    CHECK(quadros_alocados == total_3);
+    processo_execucao = -1;
+    poe_F();
+    so_escalona(F);                                           /* o init (entrada 0) executa */
+    CHECK(kernel_mata_proc(2, F) == 2);                       /* mata o contador (pid 2) */
+    CHECK(quadros_alocados == total_3 - quadros_do_programa(1));
+    CHECK(tabela_processos[1].estado == LIVRE && tabela_processos[1].pt == -1);
+    CHECK(kernel_mata_proc(3, F) == 3);
+    CHECK(quadros_alocados == quadros_do_programa(2));
+    /* b. o processo se mata com mata_proc(0) (ele não conhece o próprio pid) */
+    reset();
+    kernel_cria_proc(PROG_INIT); kernel_cria_proc(PROG_CONTADOR); kernel_cria_proc(PROG_CONTADOR);
+    poe_F();
+    so_escalona(F);                                           /* init */
+    avanca(T_QUANTUM);                                        /* preempção: o 2º processo executa */
+    CHECK(processo_execucao == 1);
+    int antes = quadros_alocados;
+    kernel_mata_proc(0, F);
+    CHECK(tabela_processos[1].estado == LIVRE);
+    CHECK(quadros_alocados == antes - quadros_do_programa(1));
+    CHECK(processo_execucao != 1 && processo_execucao >= 0);  /* outro foi escolhido */
+    /* c. o quadro que sobrou pode ser reaproveitado por um processo novo */
+    CHECK(kernel_cria_proc(PROG_CONTADOR) == 4);
+    CHECK(quadros_alocados == antes);
+    /* d. o sistema inteiro encerra: sobra zero */
+    encerra_processos();
+    CHECK(quadros_alocados == 0);
+    CHECK(halt_chamado == 1);
+    for (int q = PRIMEIRO_LIVRE_TESTE; q < MAX_QUADROS; q++) CHECK(quadro_ocupado[q] == 0);
+    /* e. criar e matar muitas vezes não vaza */
+    reset();
+    for (int rodada = 0; rodada < 200; rodada++) {
+        int pid = kernel_cria_proc(PROG_INIT);
+        CHECK(pid == rodada + 1);
+        processo_execucao = 0;
+        tabela_processos[0].estado = EXECUCAO;
+        fila_processos[0] = -1;
+        kernel_mata_proc(pid, F);
+    }
+    CHECK(quadros_alocados == 0);
+}
+
+static void t_excecao_mata_o_processo(void) {
+    printf("[T3: interrupções de erro (falta de página etc.)]\n");
+    for (int tipo = 1; tipo <= 5; tipo++) {
+        reset();
+        kernel_cria_proc(PROG_INIT);
+        kernel_cria_proc(PROG_CONTADOR);                      /* o culpado */
+        kernel_cria_proc(PROG_SEGFAULT);
+        poe_F();
+        so_escalona(F);
+        avanca(T_QUANTUM);                                    /* o 2º processo executa */
+        CHECK(processo_execucao == 1);
+        F[REG_IP] = 4660;                                     /* ip salvo na exceção */
+        int antes = quadros_alocados;
+        trata_excecao(tipo, F);
+        CHECK(contagem_interrupcoes[tipo] == 1);
+        CHECK(tabela_processos[1].estado == LIVRE);           /* o culpado morreu */
+        CHECK(quadros_alocados == antes - quadros_do_programa(1));
+        CHECK(halt_chamado == 0);                             /* o sistema continua */
+        CHECK(processo_execucao != 1 && processo_execucao >= 0);
+        char esperado[64];
+        snprintf(esperado, sizeof esperado, "EXCECAO %d no processo 2 ip=4660", tipo);
+        CHECK(strstr(saida, esperado) != NULL);
+        for (int i = 0; i < TAM_QUADRO; i++)                  /* F agora é o quadro do próximo processo */
+            CHECK(F[i] == tabela_processos[processo_execucao].quadro[i]);
+        CHECK(fila_ok());
+    }
+    /* quem esperava o culpado acorda com 0 (como numa morte normal) */
+    reset();
+    kernel_cria_proc(PROG_INIT);
+    kernel_cria_proc(PROG_CONTADOR);                          /* pid 2 */
+    kernel_cria_proc(PROG_SEGFAULT);                          /* pid 3: espera o pid 2 */
+    poe_F();
+    so_escalona(F);                                           /* init executa */
+    tabela_processos[2].motivo_bloqueio = ESPERA;
+    tabela_processos[2].pid_esperado = 2;
+    muda_estado(2, BLOQUEADO);
+    avanca(T_QUANTUM);                                        /* o processo 2 executa */
+    CHECK(processo_execucao == 1);
+    trata_excecao(5, F);
+    /* acordou (pode já ter sido escolhido para executar, conforme o escalonador) */
+    CHECK(tabela_processos[2].estado != BLOQUEADO && tabela_processos[2].motivo_bloqueio == NENHUM);
+    CHECK(tabela_processos[2].quadro[0] == 0);
+    /* o init com erro derruba o sistema (como mata_proc no init) */
+    reset();
+    kernel_cria_proc(PROG_INIT); kernel_cria_proc(PROG_CONTADOR);
+    poe_F();
+    so_escalona(F);
+    CHECK(processo_execucao == 0);
+    trata_excecao(5, F);
+    CHECK(halt_chamado == 1 && quadros_alocados == 0);
+    CHECK(strstr(saida, "EXCECAO 5 no processo 1") != NULL);
+    CHECK(strstr(saida, "Fim do S.O.") != NULL);
+    /* exceção sem nenhum processo de usuário: erro do próprio kernel */
+    reset();
+    processo_execucao = -1;
+    trata_excecao(2, F);
+    CHECK(halt_chamado == 1 && strstr(saida, "EXCECAO no kernel") != NULL);
+}
+
+static void t_reinicio_com_memoria_suja(void) {
+    printf("[T3: reinício com tabelas e quadros do boot anterior]\n");
+    reset();
+    kernel_cria_proc(PROG_INIT); kernel_cria_proc(PROG_CONTADOR);
+    /* simula o R: a memória e a tabela de processos ficam como estão, o resto é reiniciado */
+    tabela_processos[1].pt = 3;                               /* aponta para quadro do kernel */
+    tabela_processos[0].pt = 99;                              /* quadro "de usuário" de uma execução anterior */
+    CHECK(inicializa_processos(F) == 0);
+    CHECK(quadros_alocados == quadros_do_programa(2));        /* só o init novo */
+    CHECK(tabela_processos[0].pid == PID_INIT && tabela_processos[0].programa == PROG_INIT);
+    CHECK(pt_tipo(pt_do_processo(0)[0]) == PAG_LEITURA);
+    CHECK(tabela_processos[1].estado == LIVRE && tabela_processos[1].pt == -1);
+    CHECK(quadro_ocupado[3] == 1);                            /* o kernel continua protegido */
+    CHECK(num_processos_criados == 1 && contagem_interrupcoes[BOOT] == 1);
+    CHECK(F[REG_SR] == SR_PAGINACAO && F[REG_IP] == IP_INICIAL && F[REG_PT] == tabela_processos[0].pt * TAM_QUADRO_MEM);
+    /* se o init não puder ser criado, o boot falha sem deixar quadros presos */
+    reset();
+    limite_quadros = 2;
+    mem_inicializa(PRIMEIRO_LIVRE_TESTE);
+    limite_quadros = 2;
+    disco_tamanho[PROG_INIT] = 0;
+    CHECK(inicializa_processos(F) == -1);
+    CHECK(quadros_alocados == 0);
+}
+
+static void t_fim_da_imagem_protege_o_kernel(void) {
+    printf("[T3: o gerenciador nunca entrega quadros do kernel]\n");
+    reset();
+    for (int i = 0; i < NUM_PROCESSOS; i++) kernel_cria_proc(PROG_CONTADOR);
+    for (int i = 0; i < NUM_PROCESSOS; i++) {
+        int *pt = pt_do_processo(i);
+        CHECK(tabela_processos[i].pt >= PRIMEIRO_LIVRE_TESTE);
+        for (int j = 0; j < PT_ENTRADAS; j++)
+            if (pt_tipo(pt[j]) != PAG_AUSENTE) CHECK(pt_quadro(pt[j]) >= PRIMEIRO_LIVRE_TESTE);
+    }
+}
+
+static void suite_legada(void) {
+    t_tabela_e_pid();
+    t_libera_entrada();
+    t_monta_quadro_inicial();
+    t_escolhe_proximo();
+    t_so_escalona();
+    t_kernel_mata_proc();
+    t_kernel_le();
+    t_kernel_espera_proc();
+    t_morte_acorda_esperando();
+    t_pendencias_leitura();
+    t_so_escalona_acorda_leitor();
+    t_console_pronta();
+    t_kernel_escreve();
+    t_so_escalona_escrita();
+    t_reinicio();
+    t_pid_diferente_da_entrada();
+    t_fila();
+    t_cria_proc_tabela_cheia();
+}
+
+int main(void) {
+    /* a lógica de processos/estados/fila vale para QUALQUER escalonador:
+     * roda a suíte antiga nos dois (com prioridades iguais, PRIO desempata pela fila) */
+    int esc[2] = { ESCALONADOR_RR, ESCALONADOR_PRIO };
+    for (int k = 0; k < 2; k++) {
+        escalonador = esc[k];
+        printf("\n===== suíte base com %s =====\n", k == 0 ? "ROUND-ROBIN" : "PRIORIDADE");
+        suite_legada();
+    }
+
+    printf("\n===== quantum, prioridade e métricas =====\n");
+    t_overflow_da_prioridade();
+    t_atualiza_prio();
+    t_escolhe_por_prioridade();
+    t_so_tick_quantum();
+    t_so_tick_fila_vazia();
+    t_so_tick_acordado_e_preemptado();
+    t_so_tick_idle();
+    t_prioridade_io_vs_cpu();
+    t_metricas_muda_estado();
+    t_metricas_sem_resposta();
+    t_metricas_entrada_reaproveitada();
+    t_metricas_invariantes();
+    t_contagem_syscalls();
+    t_reinicio_limpa_metricas();
+    t_historico_limite();
+    t_print_metricas_formato();
+    t_print_metricas_paginacao();
+    t_print_metricas_pelo_encerra();
+    t_print_metricas_sem_paginacao();
+
+    printf("\n===== T3: paginação =====\n");
+    t_cria_proc_paginado();
+    t_programas_diferentes();
+    t_mesmo_binario_dados_isolados();
+    t_cria_proc_erros();
+    t_morte_devolve_quadros();
+    t_excecao_mata_o_processo();
+    t_reinicio_com_memoria_suja();
+    t_fim_da_imagem_protege_o_kernel();
+
+    printf("\n%d verificacoes, %d falha(s)\n", total, falhas);
+    return falhas ? 1 : 0;
+}
