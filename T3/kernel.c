@@ -119,6 +119,7 @@ int tempo_total_ocioso = 0;
 int contagem_interrupcoes[NUM_INTERRUPCOES];
 int num_preempcoes = 0;
 int num_faltas_pagina = 0; // faltas de página de código atendidas (todas as que não mataram o processo)
+int num_precargas = 0; // páginas de código carregadas ANTES de serem pedidas (ver garante_continuacao)
 struct MetricasProcessos historico_metricas[MAX_HISTORICO];
 
 // "Processo" idle
@@ -283,7 +284,7 @@ int monta_quadro_inicial(int idx_tabela, int pid, int sp, int ip) {
 }
 
 // acesso à memória física por número de quadro (o kernel roda com P=0: endereço virtual = físico)
-#ifndef TESTE_NO_COMPUTADOR   // nos testes (no computador) esta função é um dublê sobre uma memória simulada
+#ifndef TESTE   // nos testes (no computador) esta função é um dublê sobre uma memória simulada
 int *mem_ptr(int q) {
     return (int *)(q * TAM_QUADRO_MEM);
 }
@@ -312,14 +313,47 @@ void libera_espaco(int idx_tabela) {
     tabela_processos[idx_tabela].pt = -1;
 }
 
+// Uma instrução do Mancha tem 1 palavra, ou 2 se usa o modo imediato, absoluto ou deslocamento. A CPU
+// busca o opcode (e avança o ip) ANTES de buscar a segunda palavra. Se o opcode é a última palavra de
+// uma página e a página seguinte não está na memória, a falta de página acontece com o ip já PASSADO
+// do opcode: carregar a página e retomar nesse ip faria a CPU ler o operando como se fosse um opcode.
+// Por isso, ao carregar uma página, olhamos a sua última palavra e, se ela pode ser um opcode que pede
+// uma segunda palavra, carregamos também a página seguinte.
+// A regra imita instrucao_requer_imediato() do simulador. Formato (2 bits altos): 00 registrador
+// (MOD nos bits 5 a 3: 4 = imediato, 5 = absoluto, 6 = deslocamento), 01 especial, 10 e 11 nunca têm
+// segunda palavra. O formato especial é tratado de forma conservadora (sempre "pode"): errar para
+// este lado só custa uma página carregada a mais, nunca uma instrução quebrada.
+int palavra_pede_extensao(int w) {
+    int formato = (w >> 14) & 3;
+    if (formato == 0) {
+        int mod = (w >> 3) & 7;
+        return mod >= 4 && mod <= 6;
+    }
+    return formato == 1;
+}
+
+// depois de mapear a página @pagina de código (no quadro @q) do processo @idx_tabela, carrega as páginas
+// seguintes enquanto a última palavra da página anterior puder ser um opcode com segunda palavra.
+// Devolve 0 se ok, -1 se faltou quadro ou o disco falhou (o que já foi mapeado fica mapeado).
+int garante_continuacao(int idx_tabela, int *pt, int pagina, int q) {
+    for (;;) {
+        int *conteudo = mem_ptr(q);
+        if (!palavra_pede_extensao(conteudo[TAM_QUADRO_MEM / 2 - 1])) { return 0; }
+        pagina++;
+        if (pagina >= tabela_processos[idx_tabela].paginas_codigo) { return 0; } // acabou o programa
+        if (pt_tipo(pt[pagina]) != PAG_AUSENTE) { return 0; }                    // já está lá
+        q = mem_aloca();
+        if (q < 0) { return -1; }
+        if (carrega_pagina(tabela_processos[idx_tabela].programa, pagina, q) != 0) {
+            mem_libera(q);
+            return -1;
+        }
+        pt_mapeia_codigo(pt, pagina, q);
+        num_precargas++;
+    }
+}
+
 // monta o espaço de endereçamento do programa na tabela de páginas do quadro @q_pt:
-//   código: SÓ a página 0 é carregada agora (ela traz o cabeçalho com o tamanho do programa). As outras
-//           ficam ausentes (tipo 0) e vêm do disco quando o processo tentar executá-las: ver
-//           trata_falta_codigo. O tamanho fica em paginas_codigo, na tabela de processos.
-//   dados:  uma página por página de código (é onde ficam as variáveis globais, que o
-//           programa lê pelo mesmo número de página virtual) mais uma de pilha, no fim; todas já
-//           alocadas, como no T3 parte I (falta de dados não é tratável: a CPU não guarda o endereço)
-//           e a página 0 do código, repetida como dado somente leitura em PAGINA_SO_LEITURA
 // devolve o sp inicial (topo da pilha) ou -1 se faltou memória ou o programa é inválido.
 // Em caso de erro, o que já foi alocado fica mapeado na tabela e quem chamou libera.
 int monta_espaco(int programa, int q_pt, int idx_tabela) {
@@ -335,6 +369,7 @@ int monta_espaco(int programa, int q_pt, int idx_tabela) {
     int paginas = (tamanho + TAM_QUADRO_MEM - 1) / TAM_QUADRO_MEM;
     if (paginas > PAGINAS_POR_TRILHA) { return -1; }
     tabela_processos[idx_tabela].paginas_codigo = paginas;
+    if (garante_continuacao(idx_tabela, pt, 0, q) != 0) { return -1; }
     for (int i = 0; i <= paginas; i++) {
         q = mem_aloca();
         if (q < 0) { return -1; }
@@ -407,6 +442,7 @@ void limpa_metricas() {
     }
     num_preempcoes = 0;
     num_faltas_pagina = 0;
+    num_precargas = 0;
     // zera o histórico de processos
     for (int i = 0; i < MAX_HISTORICO; i++) {
         historico_metricas[i].pid = 0;
@@ -537,12 +573,7 @@ void so_tick(int *quadro) {
 // Falta de página (interrupção 5) de um processo: devolve 1 se foi uma falta de CÓDIGO legítima, já
 // resolvida (a página foi lida do disco e mapeada: a execução retoma na mesma instrução), ou 0 se o
 // processo fez um acesso ilegal (ou não há como atendê-lo) e precisa morrer.
-// O Mancha não guarda o endereço que faltou. O ip salvo permite distinguir:
-//   - página de código do ip JÁ mapeada: a busca da instrução funcionou, então o que faltou foi um
-//     DADO. Todos os dados estão mapeados desde a criação, então é um acesso ilegal.
-//   - página de código do ip ausente: foi a busca da instrução e o endereço da falta é o próprio ip.
-//     Legítima se a página existe no programa; ilegal se está além do tamanho dele.
-// Limitação: uma instrução de dado que é a última da sua página, com a página seguinte ainda não
+// Problema: uma instrução de dado que é a última da sua página, com a página seguinte ainda não
 // carregada, deixa no quadro um ip na página seguinte e é confundida com falta de código.
 int trata_falta_codigo(int *quadro) {
     int idx = processo_execucao;
@@ -559,6 +590,7 @@ int trata_falta_codigo(int *quadro) {
     pt_mapeia_codigo(pt, pagina, q);
     tabela_processos[idx].faltas_pagina++;
     num_faltas_pagina++;
+    if (garante_continuacao(idx, pt, pagina, q) != 0) { return 0; }
     return 1;
 }
 
@@ -660,6 +692,8 @@ void print_metricas(void) {
     escreve_inteiro(mem_total_usuario());
     kernel_puts(" | Faltas de pagina atendidas:");
     escreve_inteiro(num_faltas_pagina);
+    kernel_puts(" | Precargas:");
+    escreve_inteiro(num_precargas);
     escreve_caractere('\n');
 
     if (paginas_metricas) {
@@ -732,7 +766,7 @@ void encerra_processos(void) {
             libera_entrada(i);
         }
     }
-    kernel_puts("Digite E+<Enter> pra ver as métricas do S.O.");
+    kernel_puts("digite e+<Enter> pra ver as metricas");
     espera_tecla();
     escreve_caractere('\n');
     print_metricas();

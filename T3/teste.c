@@ -25,7 +25,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define TESTE_NO_COMPUTADOR   /* kernel.c não define mem_ptr: ela é um dublê, abaixo */
+#define TESTE   /* kernel.c não define mem_ptr: ela é um dublê, abaixo */
 #include "kernel.c"   /* <-- ajuste o nome do seu arquivo, se preciso */
 
 /* Se o seu kernel.c ainda não define PID_INIT, os cenários do init vão falhar
@@ -121,6 +121,7 @@ int fim_imagem(void) { return PRIMEIRO_LIVRE_TESTE * TAM_QUADRO_MEM; }
  * (é o cabeçalho que o crt0.asm grava) e a palavra 1 de cada setor diz de onde ele veio */
 static int disco_tamanho[NUM_PROGRAMAS];
 static int disco_leituras = 0;
+static int disco_ultima[NUM_PROGRAMAS][18];   /* valor da última palavra de cada setor (0 = nada de especial) */
 static int disco_falha_na_leitura = 0;    /* n > 0: a n-ésima leitura devolve erro */
 int disco_le_setor(int face, int trilha, int setor, int endereco) {
     disco_leituras++;
@@ -131,6 +132,7 @@ int disco_le_setor(int face, int trilha, int setor, int endereco) {
     if (q >= MAX_QUADROS) return 2;
     for (int i = 0; i < TAM_QUADRO_MEM / 2; i++) mem_sim[q][i] = 0;
     mem_sim[q][1] = trilha * 100 + setor + 1;
+    mem_sim[q][TAM_QUADRO_MEM / 2 - 1] = disco_ultima[trilha][setor];
     if (setor == 0) mem_sim[q][0] = disco_tamanho[trilha];
     return 0;
 }
@@ -152,6 +154,7 @@ static void reset(void) {
     disco_tamanho[PROG_SEGFAULT] = 300;
     disco_tamanho[PROG_ESCRITA_CODIGO] = 700;       /* 2 páginas */
     disco_leituras = 0; disco_falha_na_leitura = 0;
+    memset(disco_ultima, 0, sizeof disco_ultima);
     processo_execucao = -1;
     next_pid = 1;
     halt_chamado = 0;
@@ -1441,7 +1444,7 @@ static void t_print_metricas_formato(void) {
     CHECK(strstr(saida, "Tempo execucao (ticks): 123  |  Tempo ocioso: 9\n") != NULL);
     CHECK(strstr(saida, "Interrupcoes -> Boot:1 Sys:31 Con:2 Dsk:0 Rel:120\n") != NULL);
     CHECK(strstr(saida, "Excecoes -> Seg:1 Priv:0 Div0:0 Ileg:0 Pag:3\n") != NULL);
-    CHECK(strstr(saida, "Memoria -> Quadros livres:108 de 108 | Faltas de pagina atendidas:2\n") != NULL);
+    CHECK(strstr(saida, "Memoria -> Quadros livres:108 de 108 | Faltas de pagina atendidas:2 | Precargas:0\n") != NULL);
     /* a ordem dos campos P/E/B tem que bater com os estados */
     CHECK(strstr(saida, "PID 2 | Retorno:15 | Preemp:1 | Resp.Med:2 | Vezes(P/E/B):3/4/5 | Tempo(P/E/B):6/7/8 | Faltas:4\n") != NULL);
     CHECK(strstr(saida, "PID 5 | Retorno:40 | Preemp:0 | Resp.Med:0 | Vezes(P/E/B):1/1/0 | Tempo(P/E/B):0/40/0 | Faltas:0\n") != NULL);
@@ -1998,6 +2001,124 @@ static void t_falta_no_init(void) {
     CHECK(strstr(saida, "Excecoes -> Seg:0 Priv:0 Div0:0 Ileg:0 Pag:1") != NULL);
 }
 
+
+/* =====================================================================
+ * T3 parte II: instrução de duas palavras na fronteira entre páginas
+ * ===================================================================== */
+
+#define OPCODE_ST_ABS 0x0428        /* st r0, (endereço): a palavra que estava em 4094 no grande.bin */
+
+static void t_palavra_pede_extensao(void) {
+    printf("[T3 parte II: quais palavras podem ser o início de uma instrução de 2 palavras]\n");
+    /* formato registrador (00): só os modos 4 (imediato), 5 (absoluto) e 6 (deslocamento) */
+    for (int mod = 0; mod < 8; mod++) {
+        for (int codop = 0; codop < 16; codop++) {
+            int w = (0 << 14) | (codop << 10) | (0 << 6) | (mod << 3) | 3;
+            CHECK(palavra_pede_extensao(w) == (mod >= 4 && mod <= 6));
+        }
+    }
+    CHECK(palavra_pede_extensao(OPCODE_ST_ABS) == 1);          /* a palavra real do grande.bin */
+    CHECK(palavra_pede_extensao(0x1638) == 0);                 /* o operando que a CPU leu errado: mod 7, não é opcode */
+    CHECK(palavra_pede_extensao(0x0016) == 0 && palavra_pede_extensao(0x0801) == 0);
+    /* formato especial (01): conservador; condicional (10) e rápido (11): nunca */
+    for (int baixo = 0; baixo < 0x4000; baixo += 0x155) {
+        CHECK(palavra_pede_extensao(0x4000 | baixo) == 1);
+        CHECK(palavra_pede_extensao(0x8000 | baixo) == 0);
+        CHECK(palavra_pede_extensao(0xC000 | baixo) == 0);
+    }
+    /* o mcc tem int de 16 bits com sinal: as mesmas palavras vistas como negativas dão o mesmo resultado */
+    CHECK(palavra_pede_extensao((short)0x8428) == 0);
+    CHECK(palavra_pede_extensao((short)0xC428) == 0);
+    CHECK(palavra_pede_extensao((short)0x4428) == 1);
+}
+
+static void t_precarga_na_criacao(void) {
+    printf("[T3 parte II: página 0 termina num opcode de 2 palavras]\n");
+    reset();
+    disco_tamanho[PROG_INIT] = 5 * TAM_QUADRO_MEM;
+    disco_ultima[PROG_INIT][0] = OPCODE_ST_ABS;                /* última palavra do setor 0 */
+    CHECK(kernel_cria_proc(PROG_INIT) == 1);
+    int *pt = pt_do_processo(0);
+    CHECK(pt_tipo(pt[0]) == PAG_LEITURA && pt_tipo(pt[1]) == PAG_LEITURA);   /* a 1 veio junto */
+    CHECK(pt_tipo(pt[2]) == PAG_AUSENTE);                      /* e parou: a última palavra da 1 é 0 */
+    CHECK(num_precargas == 1 && num_faltas_pagina == 0 && tabela_processos[0].faltas_pagina == 0);
+    CHECK(disco_leituras == 2 && quadros_alocados == quadros_do_programa(5) + 1);
+
+    /* em cascata: cada página que termina em opcode puxa a seguinte */
+    reset();
+    disco_tamanho[PROG_INIT] = 5 * TAM_QUADRO_MEM;
+    disco_ultima[PROG_INIT][0] = OPCODE_ST_ABS;
+    disco_ultima[PROG_INIT][1] = OPCODE_ST_ABS;
+    disco_ultima[PROG_INIT][2] = OPCODE_ST_ABS;
+    CHECK(kernel_cria_proc(PROG_INIT) == 1);
+    pt = pt_do_processo(0);
+    for (int i = 0; i < 4; i++) CHECK(pt_tipo(pt[i]) == PAG_LEITURA);
+    CHECK(pt_tipo(pt[4]) == PAG_AUSENTE && num_precargas == 3);
+
+    /* não passa do fim do programa */
+    reset();
+    disco_tamanho[PROG_INIT] = 2 * TAM_QUADRO_MEM;
+    disco_ultima[PROG_INIT][0] = OPCODE_ST_ABS;
+    disco_ultima[PROG_INIT][1] = OPCODE_ST_ABS;                /* a última página do programa também "pede" */
+    CHECK(kernel_cria_proc(PROG_INIT) == 1);
+    pt = pt_do_processo(0);
+    CHECK(pt_tipo(pt[1]) == PAG_LEITURA && pt_tipo(pt[2]) == PAG_AUSENTE && num_precargas == 1);
+
+    /* falta de quadro ou erro de disco na precarga: a criação falha sem vazar nada */
+    reset();
+    disco_tamanho[PROG_INIT] = 3 * TAM_QUADRO_MEM;
+    disco_ultima[PROG_INIT][0] = OPCODE_ST_ABS;
+    limite_quadros = 2;                                        /* só cabem a tabela e a página 0 */
+    CHECK(kernel_cria_proc(PROG_INIT) == -1);
+    CHECK(quadros_alocados == 0 && next_pid == 1);
+    reset();
+    disco_tamanho[PROG_INIT] = 3 * TAM_QUADRO_MEM;
+    disco_ultima[PROG_INIT][0] = OPCODE_ST_ABS;
+    disco_falha_na_leitura = 2;                                /* falha justamente na precarga */
+    CHECK(kernel_cria_proc(PROG_INIT) == -1);
+    CHECK(quadros_alocados == 0 && next_pid == 1);
+}
+
+static void t_precarga_na_falta(void) {
+    printf("[T3 parte II: a página carregada por falta também puxa a seguinte]\n");
+    reset();
+    disco_tamanho[PROG_INIT] = 6 * TAM_QUADRO_MEM;
+    disco_ultima[PROG_INIT][3] = OPCODE_ST_ABS;                /* a página 3 termina num opcode */
+    kernel_cria_proc(PROG_ESCRITA_CODIGO);
+    kernel_cria_proc(PROG_INIT);
+    executa_o_processo(1);
+    int *pt = pt_do_processo(1);
+    int antes = quadros_alocados;
+    F[REG_IP] = 3 * TAM_QUADRO_MEM + 10;                       /* o processo salta para a página 3 */
+    trata_excecao(AUSENCIA_QUADRO, F);
+    CHECK(pt_tipo(pt[3]) == PAG_LEITURA && pt_tipo(pt[4]) == PAG_LEITURA);   /* e a 4 veio junto */
+    CHECK(pt_tipo(pt[5]) == PAG_AUSENTE);
+    CHECK(quadros_alocados == antes + 2);
+    CHECK(tabela_processos[1].faltas_pagina == 1 && num_faltas_pagina == 1 && num_precargas == 1);
+    CHECK(tabela_processos[1].estado == EXECUCAO && F[REG_IP] == 3 * TAM_QUADRO_MEM + 10);
+
+    /* se a página seguinte já está carregada, não carrega de novo */
+    disco_ultima[PROG_INIT][2] = OPCODE_ST_ABS;
+    int leituras = disco_leituras;
+    antes = quadros_alocados;
+    F[REG_IP] = 2 * TAM_QUADRO_MEM;                            /* a 2 termina em opcode; a 3 já está lá */
+    trata_excecao(AUSENCIA_QUADRO, F);
+    CHECK(disco_leituras == leituras + 1 && quadros_alocados == antes + 1 && num_precargas == 1);
+
+    /* sem quadro para a precarga: o processo morre, sem deixar nada preso */
+    reset();
+    disco_tamanho[PROG_INIT] = 6 * TAM_QUADRO_MEM;
+    disco_ultima[PROG_INIT][3] = OPCODE_ST_ABS;
+    kernel_cria_proc(PROG_ESCRITA_CODIGO);
+    kernel_cria_proc(PROG_INIT);
+    executa_o_processo(1);
+    limite_quadros = quadros_alocados + 1;                     /* cabe a página 3, não a 4 */
+    F[REG_IP] = 3 * TAM_QUADRO_MEM;
+    trata_excecao(AUSENCIA_QUADRO, F);
+    CHECK(tabela_processos[1].estado == LIVRE);
+    CHECK(quadros_alocados == quadros_do_programa(2));
+}
+
 static void suite_legada(void) {
     t_tabela_e_pid();
     t_libera_entrada();
@@ -2065,6 +2186,9 @@ int main(void) {
     t_falta_de_codigo_isolada();
     t_falta_de_codigo_ilegal();
     t_falta_no_init();
+    t_palavra_pede_extensao();
+    t_precarga_na_criacao();
+    t_precarga_na_falta();
 
     printf("\n%d verificacoes, %d falha(s)\n", total, falhas);
     return falhas ? 1 : 0;
