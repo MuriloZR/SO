@@ -19,6 +19,8 @@ all: $(T1_MOB)
 # Regra para montar o .asm em .mob usando o montador e o runtime
 %.mob: %.asm
 	$(MONTADOR) $(RUNTIME) $< -o $@
+	@mkdir -p build
+	@mv *.asm *.mob build
 
 clean:
 	rm -f *.asm *.mob
