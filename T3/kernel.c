@@ -25,6 +25,14 @@
 #define IP_INICIAL 2
 #define PAGINAS_POR_TRILHA 18  // um programa ocupa no máximo uma trilha do disco
 
+// Substituição de páginas de código quando faltam quadros
+#define SUBST_FIFO 0   // retira a página que está há mais tempo na memória
+#define SUBST_LRU  1   // retira a menos usada recentemente (envelhecimento com o bit de acesso)
+#define POLITICA_SUBSTITUICAO SUBST_LRU   // SUBST_FIFO ou SUBST_LRU (para os experimentos do relatório)
+#define PERIODO_ENVELHECIMENTO 1   // envelhece as páginas a cada tantos tiques (1 = a cada interrupção do relógio)
+#define RELATORIO_RESUMIDO 0   // 1 = o relatório vira 3 ou 4 linhas com os números dos experimentos (cabe no console)
+#define LIMITE_QUADROS_USUARIO 128   // quadros que os processos podem ocupar ao mesmo tempo (128 = sem limite)
+
 // MOTIVOS DE BLOQUEIO DE PROCESSOS
 #define NENHUM  0
 #define ESCRITA 1
@@ -66,6 +74,7 @@
 #define RELOGIO 10
 
 struct Processo {
+// T2
 // parte 1
     int pid; //
     int estado; // PRONTO, EXECUCAO, BLOQUEADO, LIVRE (se a entrada da tabela está livre)
@@ -86,9 +95,11 @@ struct Processo {
     int esperando_resposta;
     int tempo_resposta_total;
     int num_respostas;
-// parte 4 (paginação)
+// T3
+// parte 1
     int pt; // número do quadro físico onde está a tabela de páginas; -1 se não tem
     int programa; // qual programa do disco este processo executa
+// parte 2
     int paginas_codigo; // tamanho do programa em páginas (vem do cabeçalho); só as usadas estão carregadas
     int faltas_pagina; // faltas de página de código atendidas para este processo
 };
@@ -120,6 +131,32 @@ int contagem_interrupcoes[NUM_INTERRUPCOES];
 int num_preempcoes = 0;
 int num_faltas_pagina = 0; // faltas de página de código atendidas (todas as que não mataram o processo)
 int num_precargas = 0; // páginas de código carregadas ANTES de serem pedidas (ver garante_continuacao)
+int num_substituicoes = 0; // páginas de código retiradas da memória para dar lugar a outras
+int num_falhas_memoria = 0; // vezes em que não houve quadro nem página que pudesse ser retirada
+
+// configuração da substituição (variáveis, para os testes e os experimentos poderem trocar)
+int politica_substituicao = POLITICA_SUBSTITUICAO;
+int limite_inicial = LIMITE_QUADROS_USUARIO;
+int relatorio_resumido = RELATORIO_RESUMIDO;
+
+// uma linha por quadro físico: só vale para quadros que guardam uma página de CÓDIGO.
+// páginas de dados e tabelas de páginas nunca são retiradas (uma falta de dado não é tratável).
+int dono_codigo[MAX_QUADROS];    // entrada da tabela de processos dona da página; -1 = o quadro não guarda código
+int pagina_codigo[MAX_QUADROS];  // número da página virtual de código que está no quadro
+int chegada_codigo[MAX_QUADROS]; // ordem de chegada na memória (FIFO)
+int idade_codigo[MAX_QUADROS];   // contador de envelhecimento, 15 bits (LRU)
+int proxima_chegada = 0;
+int processo_em_criacao = -1;
+
+// Lista das páginas de código que estão na memória (quadros). O tratador do relógio chama
+// envelhece_codigo() a cada tique; percorrer só as páginas que existem (e não todos os quadros) é o que
+// mantém esse tratador barato: ele roda dentro do tique de TICKS_POR_FATIA instruções e, se passar disso,
+// os processos de usuário quase não executam.
+int codigo_lista[MAX_QUADROS];   // quadros que guardam código, em qualquer ordem
+int codigo_pos[MAX_QUADROS];     // posição de cada quadro em codigo_lista
+int codigo_n = 0;
+int *entrada_pt[MAX_QUADROS];    // endereço da entrada da tabela de páginas do dono (para ler/zerar o bit de acesso)
+int contador_envelhecimento = 0;    // entrada cujas páginas ainda não podem ser retiradas (criação em andamento)
 struct MetricasProcessos historico_metricas[MAX_HISTORICO];
 
 // "Processo" idle
@@ -296,13 +333,29 @@ int carrega_pagina(int programa, int pagina, int q) {
     return disco_le_setor(0, programa, pagina, q * TAM_QUADRO_MEM);
 }
 
+// a página de código que estava no quadro @q deixou de existir (retirada ou dono morto)
+void esquece_codigo(int q) {
+    if (dono_codigo[q] < 0) { return; }
+    int pos = codigo_pos[q];
+    int ultimo = codigo_lista[codigo_n - 1];
+    codigo_lista[pos] = ultimo; // o último ocupa o buraco
+    codigo_pos[ultimo] = pos;
+    codigo_n--;
+    dono_codigo[q] = -1;
+}
+
 // devolve ao gerenciador todos os quadros que a tabela de páginas do quadro @q_pt mapeia
 // (código e dados) e o próprio quadro da tabela
 void libera_frames_pt(int q_pt) {
     if (q_pt < primeiro_quadro_usuario || q_pt >= MAX_QUADROS) { return; }
     int *pt = mem_ptr(q_pt);
     for (int i = 0; i < PT_ENTRADAS; i++) {
-        if (pt_tipo(pt[i]) != PAG_AUSENTE) { mem_libera(pt_quadro(pt[i])); }
+        if (i == PT_DADOS_BASE + PAGINA_SO_LEITURA) { continue; } // alias do quadro da página 0 de código: não é dono
+        if (pt_tipo(pt[i]) != PAG_AUSENTE) {
+            int q = pt_quadro(pt[i]);
+            if (i < PT_DADOS_BASE && q < MAX_QUADROS) { esquece_codigo(q); } // a página de código deixa de existir
+            mem_libera(q);
+        }
     }
     mem_libera(q_pt);
 }
@@ -313,7 +366,7 @@ void libera_espaco(int idx_tabela) {
     tabela_processos[idx_tabela].pt = -1;
 }
 
-// Uma instrução do Mancha tem 1 palavra, ou 2 se usa o modo imediato, absoluto ou deslocamento. A CPU
+// Uma instrução tem 1 palavra, ou 2 se usa o modo imediato, absoluto ou deslocamento. A CPU
 // busca o opcode (e avança o ip) ANTES de buscar a segunda palavra. Se o opcode é a última palavra de
 // uma página e a página seguinte não está na memória, a falta de página acontece com o ip já PASSADO
 // do opcode: carregar a página e retomar nesse ip faria a CPU ler o operando como se fosse um opcode.
@@ -332,6 +385,134 @@ int palavra_pede_extensao(int w) {
     return formato == 1;
 }
 
+void repl_inicializa(void) {
+    for (int q = 0; q < MAX_QUADROS; q++) {
+        dono_codigo[q] = -1;
+        pagina_codigo[q] = 0;
+        chegada_codigo[q] = 0;
+        idade_codigo[q] = 0;
+    }
+    proxima_chegada = 0;
+    processo_em_criacao = -1;
+    codigo_n = 0;
+    contador_envelhecimento = 0;
+}
+
+// o contador de chegada é um int de 16 bits: antes que estoure, renumera 0, 1, 2... na mesma ordem
+void renormaliza_chegadas(void) {
+    int n = 0;
+    int ultimo = -1;
+    for (;;) {
+        int melhor = -1;
+        for (int q = 0; q < MAX_QUADROS; q++) {
+            if (dono_codigo[q] >= 0 && chegada_codigo[q] > ultimo) {
+                if (melhor < 0 || chegada_codigo[q] < chegada_codigo[melhor]) { melhor = q; }
+            }
+        }
+        if (melhor < 0) { break; }
+        ultimo = chegada_codigo[melhor];
+        chegada_codigo[melhor] = n;
+        n++;
+    }
+    proxima_chegada = n;
+}
+
+// uma página de código passou a estar no quadro @q
+void registra_codigo(int q, int idx_tabela, int pagina, int *pt) {
+    if (proxima_chegada >= 30000) { renormaliza_chegadas(); }
+    codigo_pos[q] = codigo_n;
+    codigo_lista[codigo_n] = q;
+    codigo_n++;
+    entrada_pt[q] = &pt[pagina];
+    dono_codigo[q] = idx_tabela;
+    pagina_codigo[q] = pagina;
+    chegada_codigo[q] = proxima_chegada;
+    proxima_chegada++;
+    idade_codigo[q] = 16384; // acabou de chegar: conta como recentemente usada
+}
+
+// mapeia a página de código @pagina no quadro @q. A página 0 também aparece como dado somente leitura
+// em PAGINA_SO_LEITURA (o mesmo quadro): se o quadro for trocado, esse alias tem que sumir junto.
+void mapeia_codigo_pagina(int *pt, int pagina, int q) {
+    pt_mapeia_codigo(pt, pagina, q);
+    if (pagina == 0) { pt[PT_DADOS_BASE + PAGINA_SO_LEITURA] = pt_entrada(PAG_LEITURA, q); }
+}
+
+// LRU por envelhecimento: a cada tique, desloca o contador de cada página uma casa para a direita e soma o
+// bit mais alto se a página foi usada desde o último tique (bit de acesso, que a CPU liga sozinha e o SO zera).
+// O contador tem 15 bits para não depender do sinal do int de 16 bits.
+void envelhece_codigo(void) {
+    for (int i = 0; i < codigo_n; i++) {
+        int q = codigo_lista[i];
+        int *entrada = entrada_pt[q];
+        int acessada = (*entrada >> 13) & 1;
+        idade_codigo[q] = (idade_codigo[q] >> 1) + acessada * 16384;
+        if (acessada) { *entrada = *entrada - 8192; } // zera o bit de acesso
+    }
+}
+
+// A página que está no quadro @q não pode ser retirada agora? Sim se a página anterior do mesmo programa
+// está na memória e termina num opcode de 2 palavras: sem a seguinte, a CPU leria o operando como opcode.
+int pagina_fixa(int q) {
+    int pagina = pagina_codigo[q];
+    if (pagina == 0) { return 0; }
+    int *pt = mem_ptr(tabela_processos[dono_codigo[q]].pt);
+    if (pt_tipo(pt[pagina - 1]) == PAG_AUSENTE) { return 0; }
+    int *anterior = mem_ptr(pt_quadro(pt[pagina - 1]));
+    return palavra_pede_extensao(anterior[TAM_QUADRO_MEM / 2 - 1]);
+}
+
+// a página do quadro @a deve ser retirada antes da do quadro @b?
+int retira_antes(int a, int b) {
+    if (politica_substituicao == SUBST_LRU && idade_codigo[a] != idade_codigo[b]) {
+        return idade_codigo[a] < idade_codigo[b]; // a usada há mais tempo: contador menor
+    }
+    return chegada_codigo[a] < chegada_codigo[b]; // FIFO (e desempate do LRU): chegou antes
+}
+
+// escolhe, entre as páginas de código na memória, a que sai. Não entram: páginas de um processo ainda
+// em criação, o quadro @proibido (a página cuja continuação está sendo carregada) e as páginas fixas.
+// Devolve o quadro, ou -1 se não há candidata.
+int escolhe_vitima(int proibido) {
+    int melhor = -1;
+    for (int i = 0; i < codigo_n; i++) {
+        int q = codigo_lista[i];
+        if (dono_codigo[q] == processo_em_criacao) { continue; }
+        if (q == proibido) { continue; }
+        if (pagina_fixa(q)) { continue; }
+        if (melhor < 0 || retira_antes(q, melhor)) { melhor = q; }
+    }
+    return melhor;
+}
+
+// tira a página de código do quadro @q da memória. Ela é de tipo 1 (só leitura) e continua intacta no
+// disco, então basta descartar: nunca há escrita de volta. (O enunciado prevê escrever de volta as páginas de
+// tipo 3, mas o nosso desenho só retira código; dados e tabelas nunca saem.)
+void desmapeia_codigo(int q) {
+    int *pt = mem_ptr(tabela_processos[dono_codigo[q]].pt);
+    int pagina = pagina_codigo[q];
+    pt[pagina] = 0;
+    if (pagina == 0) { pt[PT_DADOS_BASE + PAGINA_SO_LEITURA] = 0; }
+    esquece_codigo(q);
+    mem_libera(q);
+    num_substituicoes++;
+}
+
+// um quadro livre (e zerado) para o que for preciso. Se não há (ou o limite foi atingido), retira páginas
+// de código, uma de cada vez, até conseguir. Devolve -1 se acabarem as candidatas.
+int obtem_quadro(int proibido) {
+    for (;;) {
+        int q = mem_aloca();
+        if (q >= 0) { return q; }
+        int vitima = escolhe_vitima(proibido);
+        if (vitima < 0) {
+            num_falhas_memoria++;
+            return -1;
+        }
+        desmapeia_codigo(vitima); // com o limite abaixo do que já está em uso, uma só página pode não bastar
+    }
+}
+
 // depois de mapear a página @pagina de código (no quadro @q) do processo @idx_tabela, carrega as páginas
 // seguintes enquanto a última palavra da página anterior puder ser um opcode com segunda palavra.
 // Devolve 0 se ok, -1 se faltou quadro ou o disco falhou (o que já foi mapeado fica mapeado).
@@ -342,26 +523,35 @@ int garante_continuacao(int idx_tabela, int *pt, int pagina, int q) {
         pagina++;
         if (pagina >= tabela_processos[idx_tabela].paginas_codigo) { return 0; } // acabou o programa
         if (pt_tipo(pt[pagina]) != PAG_AUSENTE) { return 0; }                    // já está lá
-        q = mem_aloca();
+        int ancora = q; // a página anterior não pode sair enquanto carregamos a continuação dela
+        q = obtem_quadro(ancora);
         if (q < 0) { return -1; }
         if (carrega_pagina(tabela_processos[idx_tabela].programa, pagina, q) != 0) {
             mem_libera(q);
             return -1;
         }
-        pt_mapeia_codigo(pt, pagina, q);
+        mapeia_codigo_pagina(pt, pagina, q);
+        registra_codigo(q, idx_tabela, pagina, pt);
         num_precargas++;
     }
 }
 
 // monta o espaço de endereçamento do programa na tabela de páginas do quadro @q_pt:
+//   código: SÓ a página 0 é carregada agora (ela traz o cabeçalho com o tamanho do programa). As outras
+//           ficam ausentes (tipo 0) e vêm do disco quando o processo tentar executá-las: ver
+//           trata_falta_codigo. O tamanho fica em paginas_codigo, na tabela de processos.
+//   dados:  uma página por página de código (é onde ficam as variáveis globais, que o
+//           programa lê pelo mesmo número de página virtual) mais uma de pilha, no fim; todas já
+//           alocadas, como no T3 parte I (falta de dados não é tratável: a CPU não guarda o endereço)
+//           e a página 0 do código, repetida como dado somente leitura em PAGINA_SO_LEITURA
 // devolve o sp inicial (topo da pilha) ou -1 se faltou memória ou o programa é inválido.
 // Em caso de erro, o que já foi alocado fica mapeado na tabela e quem chamou libera.
 int monta_espaco(int programa, int q_pt, int idx_tabela) {
     int *pt = mem_ptr(q_pt);
     pt_limpa(pt);
-    int q = mem_aloca();
+    int q = obtem_quadro(-1);
     if (q < 0) { return -1; }
-    pt_mapeia_codigo(pt, 0, q);
+    mapeia_codigo_pagina(pt, 0, q);
     if (carrega_pagina(programa, 0, q) != 0) { return -1; }
     int *cabecalho = mem_ptr(q);
     int tamanho = cabecalho[0]; // primeira palavra do módulo: tamanho em bytes
@@ -369,14 +559,14 @@ int monta_espaco(int programa, int q_pt, int idx_tabela) {
     int paginas = (tamanho + TAM_QUADRO_MEM - 1) / TAM_QUADRO_MEM;
     if (paginas > PAGINAS_POR_TRILHA) { return -1; }
     tabela_processos[idx_tabela].paginas_codigo = paginas;
+    registra_codigo(q, idx_tabela, 0, pt);
     if (garante_continuacao(idx_tabela, pt, 0, q) != 0) { return -1; }
     for (int i = 0; i <= paginas; i++) {
-        q = mem_aloca();
+        q = obtem_quadro(-1);
         if (q < 0) { return -1; }
         pt_mapeia_dados(pt, i, q);
     }
-    // alias: a página 0 do código, vista como dado e SOMENTE LEITURA (mesmo quadro, sem alocar outro)
-    pt[PT_DADOS_BASE + PAGINA_SO_LEITURA] = pt_entrada(PAG_LEITURA, pt_quadro(pt[0]));
+    // (o alias da página 0 como dado somente leitura foi mapeado junto com a página: mapeia_codigo_pagina)
     return (paginas + 1) * TAM_QUADRO_MEM;
 }
 
@@ -389,22 +579,30 @@ int kernel_cria_proc(int programa) {
     int idx_tabela = idx_livre_tabela();
     if (idx_tabela < 0) { return -1; }
     if (next_pid < 1) { return -1; }
-    int q_pt = mem_aloca(); // a própria tabela de páginas ocupa um quadro (256 entradas de 2 bytes)
-    if (q_pt < 0) { return -1; }
+    // enquanto o processo é montado, as páginas de código dele não podem ser escolhidas como vítimas
+    processo_em_criacao = idx_tabela;
+    tabela_processos[idx_tabela].programa = programa; // garante_continuacao lê este campo durante a montagem
+    int q_pt = obtem_quadro(-1); // a própria tabela de páginas ocupa um quadro (256 entradas de 2 bytes)
+    if (q_pt < 0) {
+        processo_em_criacao = -1;
+        return -1;
+    }
     int sp_inicial = monta_espaco(programa, q_pt, idx_tabela);
     if (sp_inicial < 0) {
         libera_frames_pt(q_pt);
+        processo_em_criacao = -1;
         return -1;
     }
     int pid = pid_gen();
     if (monta_quadro_inicial(idx_tabela, pid, sp_inicial, IP_INICIAL) < 0) {
         libera_frames_pt(q_pt);
+        processo_em_criacao = -1;
         return -1;
     }
     tabela_processos[idx_tabela].quadro[REG_PT] = q_pt * TAM_QUADRO_MEM;
     tabela_processos[idx_tabela].pt = q_pt;
-    tabela_processos[idx_tabela].programa = programa;
     num_processos_criados++;
+    processo_em_criacao = -1;
     return pid;
 }
 
@@ -443,6 +641,8 @@ void limpa_metricas() {
     num_preempcoes = 0;
     num_faltas_pagina = 0;
     num_precargas = 0;
+    num_substituicoes = 0;
+    num_falhas_memoria = 0;
     // zera o histórico de processos
     for (int i = 0; i < MAX_HISTORICO; i++) {
         historico_metricas[i].pid = 0;
@@ -552,6 +752,13 @@ void atualiza_prio(int idx_tabela) {
 void so_tick(int *quadro) {
     tempo_total_exec++;
     contagem_interrupcoes[RELOGIO]++;
+    if (politica_substituicao == SUBST_LRU) {
+        contador_envelhecimento++;
+        if (contador_envelhecimento >= PERIODO_ENVELHECIMENTO) {
+            contador_envelhecimento = 0;
+            envelhece_codigo();
+        }
+    }
     if (processo_execucao < 0) { tempo_total_ocioso++; }
     if (processo_execucao >= 0 && tabela_processos[processo_execucao].estado == EXECUCAO) {
         quantum_restante--;
@@ -573,7 +780,12 @@ void so_tick(int *quadro) {
 // Falta de página (interrupção 5) de um processo: devolve 1 se foi uma falta de CÓDIGO legítima, já
 // resolvida (a página foi lida do disco e mapeada: a execução retoma na mesma instrução), ou 0 se o
 // processo fez um acesso ilegal (ou não há como atendê-lo) e precisa morrer.
-// Problema: uma instrução de dado que é a última da sua página, com a página seguinte ainda não
+// A CPU não guarda o endereço que faltou. O ip salvo permite distinguir:
+//   - página de código do ip JÁ mapeada: a busca da instrução funcionou, então o que faltou foi um
+//     DADO. Todos os dados estão mapeados desde a criação, então é um acesso ilegal.
+//   - página de código do ip ausente: foi a busca da instrução e o endereço da falta é o próprio ip.
+//     Legítima se a página existe no programa; ilegal se está além do tamanho dele.
+// Limitação: uma instrução de dado que é a última da sua página, com a página seguinte ainda não
 // carregada, deixa no quadro um ip na página seguinte e é confundida com falta de código.
 int trata_falta_codigo(int *quadro) {
     int idx = processo_execucao;
@@ -581,13 +793,14 @@ int trata_falta_codigo(int *quadro) {
     int *pt = mem_ptr(tabela_processos[idx].pt);
     if (pt_tipo(pt[pagina]) != PAG_AUSENTE) { return 0; }
     if (pagina >= tabela_processos[idx].paginas_codigo) { return 0; }
-    int q = mem_aloca();
+    int q = obtem_quadro(-1); // se não há quadro livre, outra página de código sai (FIFO ou LRU)
     if (q < 0) { return 0; }
     if (carrega_pagina(tabela_processos[idx].programa, pagina, q) != 0) {
         mem_libera(q);
         return 0;
     }
-    pt_mapeia_codigo(pt, pagina, q);
+    mapeia_codigo_pagina(pt, pagina, q);
+    registra_codigo(q, idx, pagina, pt);
     tabela_processos[idx].faltas_pagina++;
     num_faltas_pagina++;
     if (garante_continuacao(idx, pt, pagina, q) != 0) { return 0; }
@@ -625,6 +838,9 @@ void trata_excecao(int numero, int *quadro) {
 int inicializa_processos(int *quadro) {
     // a memória não é zerada no reinício: tudo que o boot anterior deixou nos quadros é lixo
     mem_inicializa((fim_imagem() + TAM_QUADRO_MEM - 1) / TAM_QUADRO_MEM);
+    limite_quadros = limite_inicial;
+    if (limite_quadros > mem_total_usuario()) { limite_quadros = mem_total_usuario(); } // 128 = "sem limite"
+    repl_inicializa();
     for (int i = 0; i < NUM_PROCESSOS; i++) {
         tabela_processos[i].pt = -1;
         libera_entrada(i);
@@ -643,10 +859,58 @@ int inicializa_processos(int *quadro) {
     return 0;
 }
 
-void print_metricas(void) {
-    int processos_por_pagina = 4; // o máximo que cabe no console é 5
-    // Etapa 1: Métricas gerais do S.O. (4 linhas + 1 de pausa = 5 linhas)
+// o console do simulador mostra no máximo 5 linhas: cada "página" do relatório tem até 4 linhas e a pausa
+void pausa_relatorio(char *mensagem) {
+    if (paginas_metricas) {
+        kernel_puts(mensagem);
+        espera_tecla();
+        escreve_caractere('\n');
+    }
+}
+
+// versão para os experimentos: tudo que o relatório de FIFO x LRU precisa, numa tela só (até 5 linhas)
+//   EXP <política> lim=<limite> t=<ticks> falt=<faltas> prec=<precargas> subst=<substituições> fmem=<falhas de memória>
+//   P<pid> r=<retorno em ticks> f=<faltas> s=<vezes em que perdeu uma página>   (uma linha por processo, até 3)
+//   Fim do S.O.
+void print_resumo_experimento(void) {
+    kernel_puts("EXP ");
+    if (politica_substituicao == SUBST_LRU) { kernel_puts("LRU"); } else { kernel_puts("FIFO"); }
+    kernel_puts(" lim=");
+    escreve_inteiro(limite_quadros);
+    kernel_puts(" t=");
+    escreve_inteiro(tempo_total_exec);
+    kernel_puts(" falt=");
+    escreve_inteiro(num_faltas_pagina);
+    kernel_puts(" prec=");
+    escreve_inteiro(num_precargas);
+    kernel_puts(" subst=");
+    escreve_inteiro(num_substituicoes);
+    kernel_puts(" fmem=");
+    escreve_inteiro(num_falhas_memoria);
     escreve_caractere('\n');
+    int linhas = 0;
+    for (int i = 0; i < MAX_HISTORICO; i++) {
+        if (historico_metricas[i].pid <= 0) { continue; }
+        if (linhas >= 3) { break; } // o console só mostra 5 linhas
+        kernel_puts("P");
+        escreve_inteiro(historico_metricas[i].pid);
+        kernel_puts(" r=");
+        escreve_inteiro(historico_metricas[i].tempo_retorno);
+        kernel_puts(" f=");
+        escreve_inteiro(historico_metricas[i].faltas_pagina);
+        escreve_caractere('\n');
+        linhas++;
+    }
+    // kernel_puts("Fim do S.O.\n");
+}
+
+void print_metricas(void) {
+    if (relatorio_resumido) {
+        print_resumo_experimento();
+        return;
+    }
+    int processos_por_pagina = 4; // o máximo que cabe no console é 5
+    // Página 1: 4 linhas (título, processos, tempos, interrupções) + pausa
     kernel_puts("=== METRICAS DO S.O. ===\n");
 
     kernel_puts("Processos criados: ");
@@ -672,7 +936,9 @@ void print_metricas(void) {
     kernel_puts(" Rel:");
     escreve_inteiro(contagem_interrupcoes[RELOGIO]);
     escreve_caractere('\n');
+    pausa_relatorio("-- Pressione E+<Enter> para continuar --");
 
+    // Página 2: 3 linhas (exceções, memória, páginas) + pausa
     kernel_puts("Excecoes -> Seg:");
     escreve_inteiro(contagem_interrupcoes[VIOLACAO_SEGMENTO]);
     kernel_puts(" Priv:");
@@ -690,17 +956,23 @@ void print_metricas(void) {
     escreve_inteiro(mem_livres());
     kernel_puts(" de ");
     escreve_inteiro(mem_total_usuario());
-    kernel_puts(" | Faltas de pagina atendidas:");
-    escreve_inteiro(num_faltas_pagina);
-    kernel_puts(" | Precargas:");
-    escreve_inteiro(num_precargas);
+    kernel_puts(" | Limite:");
+    escreve_inteiro(limite_quadros);
+    kernel_puts(" | Politica:");
+    if (politica_substituicao == SUBST_LRU) { kernel_puts("LRU"); } else { kernel_puts("FIFO"); }
     escreve_caractere('\n');
 
-    if (paginas_metricas) {
-        kernel_puts("-- Pressione E+<Enter> para ver processos --");
-        espera_tecla();
-        escreve_caractere('\n');
-    }
+    kernel_puts("Paginas -> Faltas:");
+    escreve_inteiro(num_faltas_pagina);
+    kernel_puts(" Precargas:");
+    escreve_inteiro(num_precargas);
+    kernel_puts(" Substituicoes:");
+    escreve_inteiro(num_substituicoes);
+    kernel_puts(" Falhas de memoria:");
+    escreve_inteiro(num_falhas_memoria);
+    escreve_caractere('\n');
+
+    pausa_relatorio("-- Pressione E+<Enter> para ver processos --");
 
     // Etapa 2: Métricas por processo (até 4 por tela + 1 linha de rodapé)
     int total_procs = 0;
@@ -766,9 +1038,6 @@ void encerra_processos(void) {
             libera_entrada(i);
         }
     }
-    kernel_puts("digite e+<Enter> pra ver as metricas");
-    espera_tecla();
-    escreve_caractere('\n');
     print_metricas();
     cpu_halt();
 }

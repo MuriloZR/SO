@@ -28,7 +28,7 @@ MOB2BIN   = ../simulador_completo/bin/mob2bin
 BIOS      = ../bios_mancha/src/bios.asm
 
 # a ordem desta lista e o numero de cada programa (0, 1, 2, ...) = a trilha no disco
-PROGRAMAS = init contador segfault escrita_codigo grande
+PROGRAMAS = init contador segfault escrita_codigo grande localidade
 
 INC       = .
 PROG_DIR  = programas
@@ -71,6 +71,22 @@ $(SO_MOB): $(BIOS) ponte.asm $(KERNEL_ASM) fim.asm
 run: $(SO_MOB) $(DISCO)
 	$(SIMULADOR) $(SO_MOB) -D $(DISCO)
 
+# ---- experimentos de substituicao de paginas ----
+#   make exp POL=LRU LIM=20      roda uma vez com a politica (FIFO ou LRU) e o limite de quadros dados
+# Gera uma copia do kernel em build/exp/ com os valores trocados (o kernel.c nao e alterado) e mostra o
+# relatorio resumido (3 a 5 linhas). Para o resultado ser o do "localidade", ponha MODO_EXPERIMENTO em 1
+# em programas/init.c antes (e rode 'make' uma vez para regerar o disco).
+POL ?= LRU
+LIM ?= 128
+exp: $(DISCO) ponte.asm fim.asm memoria.c kernel.c $(HEADERS)
+	@mkdir -p $(OUT)/exp
+	sed -e 's/^#define POLITICA_SUBSTITUICAO .*/#define POLITICA_SUBSTITUICAO SUBST_$(POL)/' \
+	    -e 's/^#define LIMITE_QUADROS_USUARIO .*/#define LIMITE_QUADROS_USUARIO $(LIM)/' \
+	    -e 's/^#define RELATORIO_RESUMIDO .*/#define RELATORIO_RESUMIDO 1/' kernel.c > $(OUT)/exp/kernel.c
+	$(CC) -I$(INC) $(OUT)/exp/kernel.c -o $(OUT)/exp/kernel.asm
+	$(MONTADOR) $(BIOS) ponte.asm $(OUT)/exp/kernel.asm fim.asm -o $(OUT)/exp/so.mob
+	$(SIMULADOR) $(OUT)/exp/so.mob -D $(DISCO)
+
 # ---- auxiliares ----
 # tamanho real (sem os zeros do final) de cada programa, em bytes e em paginas de 512 bytes
 tamanhos: $(PROG_BINS)
@@ -104,4 +120,4 @@ clean:
 # mantem os intermediarios (.asm, .mob)
 .SECONDARY:
 
-.PHONY: all run tamanhos ids test clean
+.PHONY: all run exp tamanhos ids test clean

@@ -1,5 +1,5 @@
 #define TAM_QUADRO_MEM    512   // bytes por quadro físico (fixo no hardware)
-#define MAX_QUADROS       128   // quadros que o gerenciador conhece (0..127 = 64 KB; ver nota abaixo)
+#define MAX_QUADROS       104   // quadros que o gerenciador conhece: 0 a 103 = endereços 0 a 0xCFFF
 #define PT_ENTRADAS       256   // entradas de uma tabela de páginas (0-127 código, 128-255 dados)
 #define PT_DADOS_BASE     128
 
@@ -9,14 +9,17 @@
 #define PAG_ESCRITA_LIMPA 2
 #define PAG_ESCRITA_MOD   3
 
-// MAX_QUADROS = 128, pois kernel e o disco só endereçam 16 bits (64 KB).
+// dois limites de MAX_QUADROS.
+//  1. O disco recebe o endereço de destino por duas portas de 8 bits: só alcança 64 KB (quadros 0 a 127).
+//  2. A BIOS usa duas pilhas que não fazem parte da imagem: pilha_nucleo = 0xE000 e pilha_sistema = 0xF000.
+//     Ambas crescem para baixo, então os quadros logo abaixo delas NÃO podem ser entregues a processos.
 
 int quadro_ocupado[MAX_QUADROS];   // 1 = ocupado (kernel ou processo), 0 = livre
 int primeiro_quadro_usuario = 0;   // quadros abaixo deste são do kernel e nunca são entregues
 int limite_quadros = MAX_QUADROS;  // máximo de quadros de usuário alocados ao mesmo tempo (parte III)
 int quadros_alocados = 0;          // quadros de usuário atualmente alocados
 
-// implementada pelo kernel (endereço físico do quadro q, como ponteiro); nos testes é um dublê
+// implementada pelo kernel: endereço físico do quadro q, como ponteiro
 int *mem_ptr(int q);
 
 // zera os 512 bytes do quadro q
