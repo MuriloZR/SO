@@ -901,7 +901,6 @@ void print_resumo_experimento(void) {
         escreve_caractere('\n');
         linhas++;
     }
-    // kernel_puts("Fim do S.O.\n");
 }
 
 void print_metricas(void) {

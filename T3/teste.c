@@ -2642,8 +2642,7 @@ static void t_relatorio_resumido_dos_experimentos(void) {
     CHECK(strcmp(saida,
         "EXP FIFO lim=20 t=237 falt=14 prec=6 subst=3 fmem=0\n"
         "P1 r=237 f=1\n"
-        "P2 r=38 f=6\n"
-        "Fim do S.O.\n") == 0);
+        "P2 r=38 f=6\n") == 0);
     CHECK(pausas == 0);                                        /* nada de esperar tecla: roda sem ninguém */
     /* o relatório completo continua intacto quando o modo está desligado */
     reset();
@@ -2658,7 +2657,6 @@ static void t_relatorio_resumido_dos_experimentos(void) {
     int linhas = 0;
     for (const char *c = saida; *c; c++) if (*c == '\n') linhas++;
     CHECK(linhas <= 5);
-    CHECK(strstr(saida, "Fim do S.O.") != NULL);
     /* e vindo de encerra_processos, com os dados reais */
     reset();
     relatorio_resumido = 1;

@@ -8,7 +8,7 @@
 .PHONY: all simulador_completo compilador_c bios_mancha T1 T2\
         clean clean-simulador_completo clean-compilador_c clean-bios_mancha clean-T1 clean-T2
 
-all: simulador_completo compilador_c bios_mancha T1 T2
+all: simulador_completo compilador_c bios_mancha T1 T2 T3
 
 simulador_completo:
 	$(MAKE) -C simulador_completo all
@@ -19,14 +19,16 @@ compilador_c: simulador_completo
 bios_mancha: simulador_completo compilador_c
 	$(MAKE) -C bios_mancha all
 
-# T1 precisa do compilador mcc e das bibliotecas de runtime prontas, dependendo de compilador_c
 T1: compilador_c
 	$(MAKE) -C T1 all
 
-T2: compilador_c
+T2: bios_mancha
 	$(MAKE) -C T2 all
 
-clean: clean-compilador_c clean-bios_mancha clean-simulador_completo clean-T1 clean-T2
+T3: bios_mancha
+	$(MAKE) -C T3 all
+
+clean: clean-compilador_c clean-bios_mancha clean-simulador_completo clean-T1 clean-T2 clean-T3
 
 clean-simulador_completo:
 	$(MAKE) -C simulador_completo clean
@@ -42,3 +44,6 @@ clean-T1:
 
 clean-T2:
 	$(MAKE) -C T2 clean
+
+clean-T3:
+	$(MAKE) -C T3 clean
