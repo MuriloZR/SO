@@ -1586,7 +1586,10 @@ static void t_cria_proc_paginado(void) {
     CHECK(p->quadro[REG_PT] == p->pt * TAM_QUADRO_MEM);       /* s4 = endereço físico da tabela */
     CHECK(p->quadro[REG_IP] == IP_INICIAL);                   /* pula a palavra de cabeçalho */
     CHECK(p->quadro[REG_SR] == SR_PAGINACAO);
-    CHECK(p->quadro[REG_SP] == SP_INICIAL && SP_INICIAL == 0);   /* 65536: o último endereço da última página; o 1º push grava em 0xFFFE */
+    CHECK(p->quadro[REG_SP] == SP_INICIAL);
+    CHECK((SP_INICIAL & 0xFFFF) == 0 && SP_INICIAL == 128 * TAM_QUADRO_MEM);   /* 65536: o fim do espaço (0 em 16 bits); o 1º push grava em 0xFFFE */
+    CHECK(((SP_INICIAL - 2) & 0xFFFF) == 0xFFFE);                              /* e esse endereço está na última página */
+    CHECK((((SP_INICIAL - 2) & 0xFFFF) >> 9) == PAGINA_TOPO);
 
     int *pt = pt_do_processo(0);
     CHECK(pt_tipo(pt[0]) == PAG_LEITURA);
@@ -2707,7 +2710,7 @@ static void t_pilha_no_topo(void) {
     disco_tamanho[PROG_INIT] = 600;                            /* C = 2 */
     kernel_cria_proc(PROG_INIT);
     int *pt = pt_do_processo(0);
-    CHECK(tabela_processos[0].quadro[REG_SP] == 0);
+    CHECK((tabela_processos[0].quadro[REG_SP] & 0xFFFF) == 0);   /* 65536 vira 0 em 16 bits */
     CHECK(pt_tipo(pt[255]) == PAG_ESCRITA_MOD);                /* a última entrada da tabela: página de dados 127 */
     CHECK(PT_DADOS_BASE + PAGINA_TOPO == 255);
     /* o 1º push cai em 0xFFFE, na última página; a pilha cabe PAGINAS_PILHA * 256 palavras */

@@ -30,7 +30,13 @@
 // estouro vira a interrupção 5 em vez de pisar nas variáveis globais, que ficam nas páginas de dados baixas.
 #define PAGINAS_PILHA 2
 #define PAGINA_TOPO 127
-#define SP_INICIAL 0   // 65536 num inteiro de 16 bits: o primeiro push (que decrementa antes de gravar) escreve em 0xFFFE
+
+// SP_INICIAL é o primeiro endereço DEPOIS da última página do espaço virtual: (127 + 1) * 512 = 65536.
+// Num inteiro de 16 bits isso dá a volta e vale 0, mas é o FIM do espaço de endereçamento, não o endereço 0:
+// o push decrementa o sp ANTES de gravar, então o primeiro push (e o call do crt0) escreve em 65534 = 0xFFFE,
+// a última palavra da última página. O programa pilha_funda imprime o endereço de uma variável local
+// (algo como FFFA) para mostrar isso.
+#define SP_INICIAL ((PAGINA_TOPO + 1) * TAM_QUADRO_MEM)
 #define PAGINAS_POR_TRILHA 18  // um programa ocupa no máximo uma trilha do disco
 
 // Substituição de páginas de código quando faltam quadros
