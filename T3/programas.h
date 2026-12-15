@@ -1,4 +1,5 @@
 // Numero do programa = posicao em PROGRAMAS no Makefile = trilha do disco (face 0, setor 0).
+// Ao incluir, remover ou reordenar um programa, mude os DOIS lugares (Makefile e aqui);
 // 'make ids' mostra a correspondencia que o Makefile esta usando.
 
 #ifndef PROGRAMAS_H
@@ -10,8 +11,10 @@
 #define PROG_ESCRITA_CODIGO  3
 #define PROG_GRANDE          4
 #define PROG_LOCALIDADE      5
+#define PROG_PILHA_FUNDA     6
+#define PROG_PILHA_ESTOURO   7
 
-#define NUM_PROGRAMAS        6
+#define NUM_PROGRAMAS        8
 
 // Todo processo enxerga, a partir deste endereço virtual (página de dados 50), a PRIMEIRA página do
 // próprio código como dado SOMENTE LEITURA. Ler dá o cabeçalho (tamanho do módulo); escrever causa a

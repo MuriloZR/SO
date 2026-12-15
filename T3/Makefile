@@ -28,7 +28,7 @@ MOB2BIN   = ../simulador_completo/bin/mob2bin
 BIOS      = ../bios_mancha/src/bios.asm
 
 # a ordem desta lista e o numero de cada programa (0, 1, 2, ...) = a trilha no disco
-PROGRAMAS = init contador segfault escrita_codigo grande localidade
+PROGRAMAS = init contador segfault escrita_codigo grande localidade pilha_funda pilha_estouro
 
 INC       = .
 PROG_DIR  = programas

@@ -5,12 +5,14 @@
 //   EXCECAO 5 no processo N ip=...   <- o "segfault" é morto pela falta de página
 //   EXCECAO 1 no processo N ip=...   <- o "escrita_codigo" é morto pela violação de proteção
 //   EBFADC K  <- o "grande" executa páginas de código que só foram carregadas na hora (ver 'Faltas' no relatório)
+//   K      <- a pilha funda (80 níveis de recursão) coube nas duas páginas de pilha, sem pisar nas globais
+//   p....  <- a recursão sem fim estoura a pilha: EXCECAO 5 só para ela
 //   LK     <- o "localidade" roda com as quentes/frias (FIFO x LRU): K = soma conferida
 //   F      <- o init chegou ao fim: o sistema encerra e imprime as métricas
 #include "../mstdlib.h"
 
 // 1 = só roda o programa "localidade" (para os experimentos de FIFO x LRU com limite de quadros)
-#define MODO_EXPERIMENTO 1
+#define MODO_EXPERIMENTO 0
 
 void init(void) {
     int a;
@@ -41,6 +43,12 @@ void init(void) {
 
         // código carregado por demanda: o programa é grande e só as páginas usadas vêm do disco
         g = cria_proc(PROG_GRANDE);
+        espera_proc(g);
+
+        // pilha no topo do espaço virtual: uma recursão funda que cabe (K) e outra sem fim que estoura (EXCECAO 5)
+        g = cria_proc(PROG_PILHA_FUNDA);
+        espera_proc(g);
+        g = cria_proc(PROG_PILHA_ESTOURO);
         espera_proc(g);
 
     }

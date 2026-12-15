@@ -1569,8 +1569,8 @@ static void t_print_metricas_sem_paginacao(void) {
  * ===================================================================== */
 
 /* quantos quadros o programa pede: 1 (tabela) + código + (código + 1) de dados */
-/* na criação: 1 (tabela) + 1 (só a página 0 do código) + (paginas_codigo + 1) de dados */
-static int quadros_do_programa(int paginas_codigo) { return 1 + 1 + (paginas_codigo + 1); }
+/* na criação: 1 (tabela) + 1 (só a página 0 do código) + paginas_codigo de dados (globais) + PAGINAS_PILHA de pilha */
+static int quadros_do_programa(int paginas_codigo) { return 1 + 1 + paginas_codigo + PAGINAS_PILHA; }
 
 static int *pt_do_processo(int idx) { return mem_sim[tabela_processos[idx].pt]; }
 
@@ -1586,18 +1586,20 @@ static void t_cria_proc_paginado(void) {
     CHECK(p->quadro[REG_PT] == p->pt * TAM_QUADRO_MEM);       /* s4 = endereço físico da tabela */
     CHECK(p->quadro[REG_IP] == IP_INICIAL);                   /* pula a palavra de cabeçalho */
     CHECK(p->quadro[REG_SR] == SR_PAGINACAO);
-    CHECK(p->quadro[REG_SP] == 3 * TAM_QUADRO_MEM);           /* topo da 3ª página de dados (a de pilha) */
+    CHECK(p->quadro[REG_SP] == SP_INICIAL && SP_INICIAL == 0);   /* 65536: o último endereço da última página; o 1º push grava em 0xFFFE */
 
     int *pt = pt_do_processo(0);
     CHECK(pt_tipo(pt[0]) == PAG_LEITURA);
     CHECK(pt_tipo(pt[1]) == PAG_AUSENTE);                     /* parte II: a página 1 só vem se for usada */
     CHECK(pt_tipo(pt[2]) == PAG_AUSENTE);                     /* além do código: ausente */
     CHECK(p->paginas_codigo == 2 && p->faltas_pagina == 0);
-    for (int i = 0; i < 3; i++) CHECK(pt_tipo(pt[PT_DADOS_BASE + i]) == PAG_ESCRITA_MOD);
-    CHECK(pt_tipo(pt[PT_DADOS_BASE + 3]) == PAG_AUSENTE);
+    for (int i = 0; i < 2; i++) CHECK(pt_tipo(pt[PT_DADOS_BASE + i]) == PAG_ESCRITA_MOD);   /* globais: páginas 0 e 1 (C = 2) */
+    CHECK(pt_tipo(pt[PT_DADOS_BASE + 2]) == PAG_AUSENTE);                                  /* a seguir, nada até a pilha */
+    for (int i = 0; i < PAGINAS_PILHA; i++) CHECK(pt_tipo(pt[PT_DADOS_BASE + PAGINA_TOPO - i]) == PAG_ESCRITA_MOD);
+    CHECK(pt_tipo(pt[PT_DADOS_BASE + PAGINA_TOPO - PAGINAS_PILHA]) == PAG_AUSENTE);        /* abaixo da pilha: ausente (guarda) */
     int n_mapeadas = 0;
     for (int i = 0; i < PT_ENTRADAS; i++) if (pt_tipo(pt[i]) != PAG_AUSENTE) n_mapeadas++;
-    CHECK(n_mapeadas == 5);                                   /* 1 de código + 3 de dados + o alias só leitura */
+    CHECK(n_mapeadas == 1 + 2 + PAGINAS_PILHA + 1);           /* 1 de código + 2 de globais + a pilha + o alias só leitura */
     CHECK(pt_tipo(pt[PT_DADOS_BASE + PAGINA_SO_LEITURA]) == PAG_LEITURA);
     CHECK(pt_quadro(pt[PT_DADOS_BASE + PAGINA_SO_LEITURA]) == pt_quadro(pt[0]));   /* é o mesmo quadro do código */
 
@@ -1606,8 +1608,12 @@ static void t_cria_proc_paginado(void) {
     CHECK(mem_ptr(pt_quadro(pt[0]))[0] == 600);               /* cabeçalho: tamanho do módulo */
     CHECK(mem_ptr(pt_quadro(pt[0]))[1] == PROG_INIT * 100 + 0 + 1);
     /* os dados começam zerados (o simulador não zera a memória: o kernel tem que zerar) */
-    for (int i = 0; i < 3; i++) {
-        int *d = mem_ptr(pt_quadro(pt[PT_DADOS_BASE + i]));
+    int paginas_de_dados[2 + 8];
+    int n_dados = 0;
+    for (int i = 0; i < 2; i++) paginas_de_dados[n_dados++] = PT_DADOS_BASE + i;
+    for (int i = 0; i < PAGINAS_PILHA; i++) paginas_de_dados[n_dados++] = PT_DADOS_BASE + PAGINA_TOPO - i;
+    for (int k = 0; k < n_dados; k++) {
+        int *d = mem_ptr(pt_quadro(pt[paginas_de_dados[k]]));
         int sujo = 0;
         for (int j = 0; j < TAM_QUADRO_MEM / 2; j++) if (d[j] != 0) sujo++;
         CHECK(sujo == 0);
@@ -1631,7 +1637,7 @@ static void t_programas_diferentes(void) {
     CHECK(kernel_cria_proc(PROG_CONTADOR) == 1);              /* 1 página de código */
     CHECK(quadros_alocados == quadros_do_programa(1));
     CHECK(pt_tipo(pt_do_processo(0)[0]) == PAG_LEITURA && pt_tipo(pt_do_processo(0)[1]) == PAG_AUSENTE);
-    CHECK(tabela_processos[0].quadro[REG_SP] == 2 * TAM_QUADRO_MEM);
+    CHECK(tabela_processos[0].quadro[REG_SP] == SP_INICIAL);
     disco_tamanho[PROG_SEGFAULT] = 512;                       /* exatamente 1 página: não pode virar 2 */
     CHECK(kernel_cria_proc(PROG_SEGFAULT) == 2);
     CHECK(quadros_alocados == 2 * quadros_do_programa(1));
@@ -2146,6 +2152,7 @@ static int quadro_da_pagina(int idx, int pagina) {
     return pt_tipo(pt[pagina]) == PAG_AUSENTE ? -1 : pt_quadro(pt[pagina]);
 }
 
+
 static int codigo_na_memoria(void) {
     int n = 0;
     for (int q = 0; q < MAX_QUADROS; q++) if (dono_codigo[q] >= 0) n++;
@@ -2299,11 +2306,11 @@ static void t_substituicao_entre_processos(void) {
         toca_pagina(1, 1);                                     /* usa o quadro que sobrava */
         CHECK(codigo_na_memoria() == cod + 1 && num_substituicoes == 0);
         int dados_do_1 = 0;
-        for (int i = 0; i < 4; i++) dados_do_1 += (pt_tipo(pt_do_processo(0)[PT_DADOS_BASE + i]) != PAG_AUSENTE);
+        for (int i = 0; i < PT_DADOS_BASE; i++) if (i != PAGINA_SO_LEITURA) dados_do_1 += (pt_tipo(pt_do_processo(0)[PT_DADOS_BASE + i]) != PAG_AUSENTE);
         toca_pagina(1, 2);                                     /* falta quadro: sai a página mais antiga (a 0 do pid 1) */
         CHECK(num_substituicoes == 1 && quadro_da_pagina(0, 0) == -1);
         CHECK(tabela_processos[0].estado != LIVRE);            /* o dono da página retirada continua vivo */
-        for (int i = 0; i < 4; i++) dados_do_1 -= (pt_tipo(pt_do_processo(0)[PT_DADOS_BASE + i]) != PAG_AUSENTE);
+        for (int i = 0; i < PT_DADOS_BASE; i++) if (i != PAGINA_SO_LEITURA) dados_do_1 -= (pt_tipo(pt_do_processo(0)[PT_DADOS_BASE + i]) != PAG_AUSENTE);
         CHECK(dados_do_1 == 0);                                /* os dados e a tabela dele não foram tocados */
         /* quando ele voltar a executar, a falta traz a página de novo */
         avanca(T_QUANTUM);
@@ -2367,19 +2374,20 @@ static void t_criacao_retira_codigo_de_outros(void) {
     printf("[T3 parte III: criar um processo com a memória cheia retira código dos outros, nunca o dele]\n");
     politica_substituicao = SUBST_FIFO;
     reset();
-    disco_tamanho[PROG_INIT] = 4 * TAM_QUADRO_MEM;
+    int precisa = 1 + 1 + 1 + PAGINAS_PILHA;                   /* tabela + código + 1 de globais + a pilha */
+    disco_tamanho[PROG_INIT] = (precisa + 1) * TAM_QUADRO_MEM; /* páginas de código suficientes para ceder */
     kernel_cria_proc(PROG_INIT);
     executa_o_processo(0);
-    toca_pagina(0, 1); toca_pagina(0, 2); toca_pagina(0, 3);   /* 4 páginas de código residentes */
+    for (int p = 1; p < precisa; p++) toca_pagina(0, p);       /* precisa páginas de código residentes */
     int cod = codigo_na_memoria();
-    CHECK(cod == 4);
+    CHECK(cod == precisa);
     limite_quadros = quadros_alocados;                         /* memória "cheia" */
-    CHECK(kernel_cria_proc(PROG_CONTADOR) == 2);               /* precisa de tabela + código + 2 de dados = 4 quadros */
-    CHECK(num_substituicoes == 4);                             /* cada um dos 4 quadros novos (tabela, código, 2 de dados) tirou uma página do init */
+    CHECK(kernel_cria_proc(PROG_CONTADOR) == 2);
+    CHECK(num_substituicoes == precisa);                       /* cada quadro novo tirou uma página de código do init */
     CHECK(quadro_da_pagina(1, 0) >= 0);                        /* o novo tem a página 0 dele */
     CHECK(dono_codigo[quadro_da_pagina(1, 0)] == 1);
     CHECK(tabela_processos[1].estado == PRONTO);
-    CHECK(codigo_na_memoria() == 1);                           /* o init ficou sem nenhuma página de código na memória; só a do novo */
+    CHECK(codigo_na_memoria() == 1);                           /* o init ficou sem nenhuma página de código na memória */
     politica_substituicao = SUBST_LRU;
 }
 
@@ -2673,6 +2681,81 @@ static void t_relatorio_resumido_dos_experimentos(void) {
     relatorio_resumido = 0;
 }
 
+
+/* =====================================================================
+ * A pilha no topo do espaço virtual
+ * ===================================================================== */
+
+/* "executa" n pushes de 2 bytes, como a CPU: sp = sp - 2, depois grava em sp. Devolve quantos deram certo
+ * antes de achar uma página de dados ausente, ou -1 se passou por uma página não gravável. */
+static int pushes_que_cabem(int idx, int n) {
+    int *pt = pt_do_processo(idx);
+    int sp = tabela_processos[idx].quadro[REG_SP] & 0xFFFF;
+    for (int i = 0; i < n; i++) {
+        sp = (sp - 2) & 0xFFFF;                                /* o sp tem 16 bits: 0 - 2 = 0xFFFE */
+        int pagina = sp >> 9;
+        int tipo = pt_tipo(pt[PT_DADOS_BASE + pagina]);
+        if (tipo == PAG_AUSENTE) return i;
+        if (tipo != PAG_ESCRITA_MOD) return -1;
+    }
+    return n;
+}
+
+static void t_pilha_no_topo(void) {
+    printf("[pilha: começa no último endereço da última página e desce de página em página]\n");
+    reset();
+    disco_tamanho[PROG_INIT] = 600;                            /* C = 2 */
+    kernel_cria_proc(PROG_INIT);
+    int *pt = pt_do_processo(0);
+    CHECK(tabela_processos[0].quadro[REG_SP] == 0);
+    CHECK(pt_tipo(pt[255]) == PAG_ESCRITA_MOD);                /* a última entrada da tabela: página de dados 127 */
+    CHECK(PT_DADOS_BASE + PAGINA_TOPO == 255);
+    /* o 1º push cai em 0xFFFE, na última página; a pilha cabe PAGINAS_PILHA * 256 palavras */
+    int palavras = PAGINAS_PILHA * (TAM_QUADRO_MEM / 2);
+    CHECK(pushes_que_cabem(0, 1) == 1);
+    CHECK(pushes_que_cabem(0, palavras) == palavras);          /* desce por todas as páginas da pilha */
+    CHECK(pushes_que_cabem(0, palavras + 1) == palavras);      /* o seguinte cai numa página ausente: interrupção 5 */
+    /* cada página da pilha é um quadro diferente, zerado */
+    for (int i = 0; i < PAGINAS_PILHA; i++)
+        for (int j = i + 1; j < PAGINAS_PILHA; j++)
+            CHECK(pt_quadro(pt[255 - i]) != pt_quadro(pt[255 - j]));
+    /* a pilha nunca encosta nas globais: entre as duas regiões há páginas ausentes */
+    int ultima_global = 1, primeira_da_pilha = PAGINA_TOPO - PAGINAS_PILHA + 1;
+    CHECK(primeira_da_pilha - ultima_global > 1);
+    for (int pag = ultima_global + 1; pag < primeira_da_pilha; pag++) {
+        if (pag == PAGINA_SO_LEITURA) continue;                /* o alias só leitura mora aqui no meio, por escolha */
+        CHECK(pt_tipo(pt[PT_DADOS_BASE + pag]) == PAG_AUSENTE);
+    }
+    /* o maior programa (18 páginas) ainda cabe: globais e pilha não se sobrepõem nem passam da tabela */
+    reset();
+    disco_tamanho[PROG_INIT] = 18 * TAM_QUADRO_MEM;
+    CHECK(kernel_cria_proc(PROG_INIT) == 1);
+    pt = pt_do_processo(0);
+    CHECK(18 + PAGINAS_PILHA <= PAGINA_TOPO + 1);
+    for (int i = 0; i < 18; i++) CHECK(pt_tipo(pt[PT_DADOS_BASE + i]) == PAG_ESCRITA_MOD);
+    CHECK(pushes_que_cabem(0, palavras) == palavras);
+    /* a morte devolve todos os quadros, inclusive os da pilha */
+    encerra_processos();
+    CHECK(quadros_alocados == 0);
+}
+
+static void t_estouro_da_pilha_mata_o_processo(void) {
+    printf("[pilha: estourar a pilha vira interrupção 5 e mata só o processo culpado]\n");
+    reset();
+    kernel_cria_proc(PROG_ESCRITA_CODIGO);
+    kernel_cria_proc(PROG_CONTADOR);                           /* pid 2: o que estoura a pilha */
+    executa_o_processo(1);
+    int antes = quadros_alocados;
+    /* a pilha cheia: o próximo push iria para uma página ausente (ver t_pilha_no_topo). O kernel recebe a
+     * interrupção 5 com um ip numa página de código mapeada: é acesso ilegal, e o processo morre. */
+    F[REG_IP] = 20;
+    trata_excecao(AUSENCIA_QUADRO, F);
+    CHECK(tabela_processos[1].estado == LIVRE);
+    CHECK(strstr(saida, "EXCECAO 5 no processo 2") != NULL);
+    CHECK(quadros_alocados == antes - quadros_do_programa(1));
+    CHECK(halt_chamado == 0 && tabela_processos[0].estado != LIVRE);   /* o resto do sistema continua */
+}
+
 static void suite_legada(void) {
     t_tabela_e_pid();
     t_libera_entrada();
@@ -2763,6 +2846,8 @@ int main(void) {
     t_alias_nao_vaza_quadro();
     t_memoria_nao_invade_as_pilhas_da_bios();
     t_limite_inicial_configurado();
+    t_pilha_no_topo();
+    t_estouro_da_pilha_mata_o_processo();
     t_lista_de_codigo();
     t_envelhecimento_so_visita_o_que_existe();
 

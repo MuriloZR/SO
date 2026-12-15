@@ -23,6 +23,14 @@
 #define SR_PAGINACAO 0x4000
 // o módulo de cada programa começa com uma palavra (seu tamanho); o código vem logo depois
 #define IP_INICIAL 2
+
+// A pilha fica no TOPO do espaço virtual, as páginas de dados 127, 126, ... (as últimas
+// entradas da tabela) e o sp começa no último endereço da última página. Como a pilha cresce para baixo, ela
+// "desce" de página em página até o limite de PAGINAS_PILHA; abaixo disso a página não existe (tipo 0) e o
+// estouro vira a interrupção 5 em vez de pisar nas variáveis globais, que ficam nas páginas de dados baixas.
+#define PAGINAS_PILHA 2
+#define PAGINA_TOPO 127
+#define SP_INICIAL 0   // 65536 num inteiro de 16 bits: o primeiro push (que decrementa antes de gravar) escreve em 0xFFFE
 #define PAGINAS_POR_TRILHA 18  // um programa ocupa no máximo uma trilha do disco
 
 // Substituição de páginas de código quando faltam quadros
@@ -541,7 +549,8 @@ int garante_continuacao(int idx_tabela, int *pt, int pagina, int q) {
 //           ficam ausentes (tipo 0) e vêm do disco quando o processo tentar executá-las: ver
 //           trata_falta_codigo. O tamanho fica em paginas_codigo, na tabela de processos.
 //   dados:  uma página por página de código (é onde ficam as variáveis globais, que o
-//           programa lê pelo mesmo número de página virtual) mais uma de pilha, no fim; todas já
+//           programa lê pelo mesmo número de página virtual: páginas 0 a C-1) mais PAGINAS_PILHA páginas de
+//           pilha NO TOPO do espaço virtual (páginas 127, 126...); entre as duas regiões nada é mapeado; todas já
 //           alocadas, como no T3 parte I (falta de dados não é tratável: a CPU não guarda o endereço)
 //           e a página 0 do código, repetida como dado somente leitura em PAGINA_SO_LEITURA
 // devolve o sp inicial (topo da pilha) ou -1 se faltou memória ou o programa é inválido.
@@ -561,13 +570,18 @@ int monta_espaco(int programa, int q_pt, int idx_tabela) {
     tabela_processos[idx_tabela].paginas_codigo = paginas;
     registra_codigo(q, idx_tabela, 0, pt);
     if (garante_continuacao(idx_tabela, pt, 0, q) != 0) { return -1; }
-    for (int i = 0; i <= paginas; i++) {
+    for (int i = 0; i < paginas; i++) { // dados: onde ficam as globais
         q = obtem_quadro(-1);
         if (q < 0) { return -1; }
         pt_mapeia_dados(pt, i, q);
     }
+    for (int i = 0; i < PAGINAS_PILHA; i++) { // pilha: no topo do espaço virtual, de cima para baixo
+        q = obtem_quadro(-1);
+        if (q < 0) { return -1; }
+        pt_mapeia_dados(pt, PAGINA_TOPO - i, q);
+    }
     // (o alias da página 0 como dado somente leitura foi mapeado junto com a página: mapeia_codigo_pagina)
-    return (paginas + 1) * TAM_QUADRO_MEM;
+    return SP_INICIAL;
 }
 
 // cria um processo que executa o programa de número @programa (PROG_<NOME>, programas.h)
